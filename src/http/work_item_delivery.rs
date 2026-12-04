@@ -1,7 +1,9 @@
 //! Control-plane admission of evidence for an exact WorkItem.
 use super::*;
+use crate::config::ApiPromptConfigFile;
 use crate::runtime::AgentMessageDeliveryService;
 use crate::runtime_db::work_item_delivery::{self, Receipt, ReceiptStatus};
+use crate::runtime_error::RuntimeError;
 use crate::types::{
     AgentMessageCallerContext, AgentMessageDeliveryError, AgentMessageDeliveryOutcome,
     AgentMessagePrincipalKind, AgentMessageSendRequest,
@@ -15,6 +17,8 @@ pub(super) struct DeliveryRequest {
     client_request_id: String,
     expected_incarnation: NonZeroU64,
     text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<ControlPromptAttachment>,
     target: Target,
     source: Source,
 }
@@ -65,6 +69,7 @@ fn valid_id(id: &str) -> bool {
 pub(super) async fn post(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
+    axum::Extension(limits): axum::Extension<ApiPromptConfigFile>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<DeliveryRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
@@ -94,6 +99,13 @@ pub(super) async fn post(
         }
         _ => return Err(bad_request("invalid WorkItem delivery target")),
     };
+    if request
+        .attachments
+        .iter()
+        .any(|attachment| !matches!(attachment, ControlPromptAttachment::Image(_)))
+    {
+        return Err(bad_request("WorkItem delivery attachments must be images"));
+    }
     let semantic = serde_json::to_value(&request).map_err(|error| error_response(error.into()))?;
     let incarnation = request.expected_incarnation.get();
     let mut prepared = AgentMessageDeliveryService::prepare(
@@ -129,7 +141,6 @@ pub(super) async fn post(
     )
     .map_err(error_response)?;
     prepared.message.kind = MessageKind::ChannelEvent;
-    prepared.message.body = MessageBody::Text { text: request.text };
     prepared.message.work_item_id = Some(work_item_id.clone());
     prepared.message.routing_context = None;
     prepared.message.metadata = None;
@@ -144,16 +155,54 @@ pub(super) async fn post(
     prepared.record.routing_context = None;
     prepared.record.expected_incarnation = Some(incarnation);
     prepared.record.work_item_id = Some(work_item_id);
+    let attachment_max_bytes = limits.attachment_max_bytes();
     let (_, receipt) = state
         .host
         .mutate_public_work_item_if_incarnation(&agent_id, incarnation, move |runtime| async move {
-            runtime
+            let delivery_id = &prepared.record.delivery_id;
+            // The host keeps the per-agent lifecycle lock through this owned mutation.
+            // Scope filenames to this delivery and lifecycle, separately from operator prompts.
+            let attachment_key = format!("work-item-delivery:{incarnation}:{delivery_id}");
+            let materialized = control::materialize_control_attachments(
+                &runtime.agent_home(),
+                request.text,
+                request.attachments,
+                attachment_max_bytes,
+                Some(&attachment_key),
+            )
+            .map_err(|error| {
+                RuntimeError::validation("invalid_work_item_attachment", error.to_string())
+            })?;
+            prepared.message.body = MessageBody::Text {
+                text: materialized.text,
+            };
+            let result = runtime
                 .enqueue_work_item_delivery(
                     prepared.message,
                     &prepared.record,
                     objective.as_deref(),
                 )
-                .await
+                .await;
+            let accepted = matches!(&result, Ok(receipt) if receipt.outcome == AgentMessageDeliveryOutcome::Accepted);
+            if !accepted && !materialized.created_paths.is_empty() {
+                // A late error can follow a committed admission. Retain files in that case,
+                // and also when the durable record cannot be read with certainty.
+                let retained = runtime.runtime_db().read_for_preparation(|tx| {
+                    Ok(
+                        crate::runtime_db::agent_message_delivery::delivery_by_id(tx, delivery_id)?
+                            .is_some_and(|record| {
+                                record.request_digest == prepared.record.request_digest
+                                    && record.outcome == AgentMessageDeliveryOutcome::Accepted
+                            }),
+                    )
+                });
+                if matches!(retained, Ok(false)) {
+                    control::remove_materialized_control_prompt_attachments(
+                        &materialized.created_paths,
+                    );
+                }
+            }
+            result
         })
         .await
         .map_err(|error| match error {

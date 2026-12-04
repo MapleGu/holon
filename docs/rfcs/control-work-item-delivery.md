@@ -17,7 +17,11 @@ The request uses snake_case throughout. `target` is one of
 `{"kind":"resume","work_item_id":"...","wait_id":"..."}`.
 `source` is `{"kind":"mail","source_id":"..."}` with one of the source
 kinds listed above. The client should use a Service objective for a new WorkItem
-and place the external content in `text`.
+and place the external content in `text`. With `work_item_delivery_images: true`, callers may add an `attachments` array
+of `{"kind":"image","media_type":"image/png","data_base64":"...","name":"..."}` objects.
+These share the control prompt body and per-attachment size limits. Images
+remain external evidence. The request key binds the image payload and delivery
+receipt. Holon keeps accepted image files across restart.
 
 The queue transaction stores the delivery receipt and triggers the exact wait.
 For `create`, it also inserts the WorkItem in `Waiting` and registers its first
