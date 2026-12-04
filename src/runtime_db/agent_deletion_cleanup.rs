@@ -92,6 +92,7 @@ const FIXED_DELETE_GUARDS: &[(&str, &str, &str)] = &[
 const PRIVATE_TABLES: &[(&str, &str)] = &[
     // Private cancellation receipts follow the target through archive and purge.
     ("operator_prompt_cancellations", "agent_id"),
+    ("work_item_delivery_finish_receipts", "agent_id"),
     ("restricted_agent_tool_settings", "agent_id"),
     // 0005: request children precede managed metadata; both precede native timers.
     ("managed_timer_requests", "agent_id"),
