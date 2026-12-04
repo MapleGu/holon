@@ -323,6 +323,8 @@ pub struct AgentMessageDeliveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
@@ -359,6 +361,8 @@ pub struct AgentMessageDeliveryReceipt {
     pub target_agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
     pub outcome: AgentMessageDeliveryOutcome,
     pub state: AgentMessageDeliveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,6 +428,7 @@ impl AgentMessageDeliveryRecord {
             delivery_id: self.delivery_id.clone(),
             target_agent_id: self.target_agent_id.clone(),
             message_id: self.message_id.clone(),
+            work_item_id: self.work_item_id.clone(),
             outcome: self.outcome,
             state: self.state,
             accepted_at: self.accepted_at,

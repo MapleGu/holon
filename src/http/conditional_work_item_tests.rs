@@ -36,7 +36,7 @@ async fn issue134_capability_is_authenticated_and_lists_conditional_mutations() 
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(
         body,
-        json!({"conditional_work_item_create": true, "conditional_work_item_event_wait": true, "conditional_work_item_complete": true})
+        json!({"conditional_work_item_create": true, "conditional_work_item_event_wait": true, "conditional_work_item_complete": true, "work_item_deliveries": true})
     );
     host.shutdown().await.unwrap();
 }

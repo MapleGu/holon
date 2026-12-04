@@ -2395,7 +2395,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             }
         }
         let original_candidate = candidate.clone();
-        let interrupted_exact_wait = if repaired_wait.is_some() {
+        let interrupted_exact_wait = if repaired_wait.is_some()
+            || crate::wake_contract::is_work_item_delivery(message)
+        {
             self.interrupted_exact_wait_recovery(
                 message,
                 existing_execution.as_ref(),
@@ -2688,7 +2690,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         let authoritative_work = existing_execution
             .as_ref()
             .and_then(|state| state.work_items.get(work_item_id));
-        let interrupted_task_result_attempt = if let Some((_, attempt)) = interrupted_exact_wait {
+        let interrupted_attempt = if let Some((_, attempt)) = interrupted_exact_wait {
             Some(attempt)
         } else if matches!(
             scenario,
@@ -2712,7 +2714,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         } else {
             None
         };
-        let interrupted_task_result_replay = interrupted_task_result_attempt.is_some()
+        let interrupted_replay = interrupted_attempt.is_some()
             && authoritative_work.is_some_and(|record| match (&record.state, &scenario) {
                 (
                     crate::domain::execution_protocol::WorkItemExecutionState::Waiting {
@@ -2759,8 +2761,8 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 });
             }
         }
-        let recovery_of_attempt_id = if interrupted_task_result_replay {
-            interrupted_task_result_attempt.map(|attempt| attempt.attempt_id)
+        let recovery_of_attempt_id = if interrupted_replay {
+            interrupted_attempt.map(|attempt| attempt.attempt_id)
         } else if matches!(
             scenario,
             scheduler::CanonicalActivationScenario::ProviderRecovery { .. }
@@ -2844,7 +2846,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 &authoritative_work.state,
                 crate::domain::execution_protocol::WorkItemExecutionState::Waiting { wait, .. }
                     if wait.wait_id == wait_id
-            ) && !interrupted_task_result_replay
+            ) && !interrupted_replay
                 && !durable_wait_authorizes_runnable
             {
                 return Ok(CanonicalClaimOutcome::RejectQueued {
@@ -2856,7 +2858,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             scenario,
             scheduler::CanonicalActivationScenario::ProviderRecovery { .. }
                 | scheduler::CanonicalActivationScenario::BlockedRecheck { .. }
-        ) && !interrupted_task_result_replay
+        ) && !interrupted_replay
             && authoritative_work.is_some_and(|record| {
                 !matches!(
                     record.state,
@@ -2966,20 +2968,41 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         )>,
     > {
         use crate::domain::execution_protocol::{
-            ExecutionAttemptState, ExecutionSourceIdentity, ExecutionWaitIngress,
-            WorkItemExecutionState,
+            ExecutionAttemptState, ExecutionSourceIdentity, WorkItemExecutionState,
         };
 
         let Some(execution) = execution else {
             return Ok(None);
         };
-        let Some(wait) = super::task_reads::exact_waiter_recovery_replay_wait(
-            message,
-            tasks,
-            work,
-            self.runtime.now(),
-        )?
-        else {
+        let wait = if crate::wake_contract::is_work_item_delivery(message) {
+            let wait_id = crate::wake_contract::authoritative_wait_correlation(message);
+            if work.unresolved_wait_conditions()?.iter().any(|condition| {
+                condition.work_item_id == message.work_item_id
+                    && Some(condition.id.as_str()) != wait_id
+            }) {
+                return Ok(None);
+            }
+            work.waits_triggered_by(&message.id)?
+                .into_iter()
+                .find(|condition| {
+                    Some(condition.id.as_str()) == wait_id
+                        && condition.status == WaitConditionStatus::Resolved
+                        && condition.cancelled_at.is_none()
+                        && condition
+                            .expires_at
+                            .is_none_or(|expires| expires > self.runtime.now())
+                        && condition.trigger_message_id() == Some(message.id.as_str())
+                        && scheduler::message_matches_wait_condition(message, condition)
+                })
+        } else {
+            super::task_reads::exact_waiter_recovery_replay_wait(
+                message,
+                tasks,
+                work,
+                self.runtime.now(),
+            )?
+        };
+        let Some(wait) = wait else {
             return Ok(None);
         };
         let owner = if let Some(work_item_id) = &message.work_item_id {
@@ -3009,7 +3032,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         let expected_source = ExecutionSourceIdentity::TriggeredWait {
             wait_id: wait.id.clone(),
             trigger_message_id: message.id.clone(),
-            ingress: Some(ExecutionWaitIngress::RuntimeOwnedInternalFollowup),
+            ingress: execution_wait_ingress(message),
         };
         // Resolved waits stay terminal. Only their interrupted canonical leaf
         // can replay the same immutable source, never a replacement wait.

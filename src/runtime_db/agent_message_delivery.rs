@@ -967,6 +967,17 @@ pub(crate) fn prepare_delivery_admission_tx(
         .state_version
         .saturating_add(u64::from(replace_existing));
     if let Some((code, diagnostic)) = rejection {
+        if code == AgentMessageDeliveryRejectionCode::MessageNotAuthorized
+            && candidate.caller.delivery_surface
+                == crate::types::MessageDeliverySurface::HttpControlWorkItemDelivery
+        {
+            use crate::runtime_error::{RuntimeError, RuntimeErrorDomain};
+            return Err(RuntimeError::new(
+                RuntimeErrorDomain::Policy,
+                "message_not_authorized",
+                diagnostic,
+            ).into());
+        }
         record.message_id = None;
         record.outcome = AgentMessageDeliveryOutcome::Rejected;
         record.state = AgentMessageDeliveryState::Rejected;

@@ -503,6 +503,14 @@ pub struct CompleteWorkItemRequest {
 pub struct WaitWorkItemRequest {
     pub expected_incarnation: std::num::NonZeroU64,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WorkItemWaitWake>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkItemWaitWake {
+    ExternalEvidence,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

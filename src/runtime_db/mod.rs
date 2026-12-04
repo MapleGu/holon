@@ -46,6 +46,7 @@ pub mod migrations;
 pub mod managed_timers;
 pub mod operator_prompt_receipts;
 pub(crate) mod operator_prompt_cancel;
+pub(crate) mod work_item_delivery;
 pub mod persistence;
 pub(crate) mod prepared_input_evidence;
 pub mod provider_admission;

@@ -119,6 +119,7 @@ pub(crate) enum WaitForWakeKind {
     OperatorInput,
     TaskResult,
     External,
+    ExternalEvidence,
     Timer,
     System,
 }
@@ -2680,6 +2681,11 @@ fn wait_condition_parts(
             vec![WakeSource::ExternalIngress {
                 external_trigger_id,
             }],
+        )),
+        WaitForWakeKind::ExternalEvidence => Ok((
+            WaitConditionKind::External,
+            None,
+            vec![WakeSource::WorkItemDelivery],
         )),
         WaitForWakeKind::Timer => {
             let timer_id = wait_resource_required(wake, resource)?;

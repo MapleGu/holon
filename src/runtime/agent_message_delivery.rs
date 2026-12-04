@@ -68,6 +68,17 @@ impl AgentMessageDeliveryService<'_> {
         Ok((scope,digest,id))
     }
 
+    pub(crate) fn work_item_delivery_locator(
+        principal: &str,
+        target: &str,
+        key: &str,
+    ) -> Result<(String, String, String)> {
+        let scope = format!("work_item_delivery:{principal}:{target}");
+        let digest = digest(b"holon.work-item-delivery.idempotency-key.v1", &key)?;
+        let id = crate::ids::agent_message_delivery_id(&scope, &digest);
+        Ok((scope, digest, id))
+    }
+
     pub(crate) fn prepare(
         request: AgentMessageSendRequest,
         mut caller: AgentMessageCallerContext,
@@ -122,8 +133,16 @@ impl AgentMessageDeliveryService<'_> {
             .causation_id
             .clone()
             .or_else(|| inherited.map(|route| route.message_id.clone()));
-        let (idempotency_scope, idempotency_key_digest, delivery_id) = Self::idempotency_locator(
-            &caller.caller_principal, &request.target_agent_id, &request.client_idempotency_key,
+        let locate = match caller.delivery_surface {
+            crate::types::MessageDeliverySurface::HttpControlWorkItemDelivery => {
+                Self::work_item_delivery_locator
+            }
+            _ => Self::idempotency_locator,
+        };
+        let (idempotency_scope, idempotency_key_digest, delivery_id) = locate(
+            &caller.caller_principal,
+            &request.target_agent_id,
+            &request.client_idempotency_key,
         )?;
         let request_digest = digest(
             b"holon.agent-message-delivery.request.v1",
@@ -183,6 +202,7 @@ impl AgentMessageDeliveryService<'_> {
             delivery_id,
             target_agent_id: request.target_agent_id,
             expected_incarnation: None,
+            work_item_id: None,
             message_id: Some(message.id.clone()),
             activation_id: None,
             turn_id: None,
@@ -1008,7 +1028,7 @@ mod tests {
                 // do not rewrite a Message after its Native/Current ACK.
                 assert!(prepared.message.turn_id.is_none());
                 let commit = target
-                    .enqueue_attempt(&prepared.message, Some(&prepared.record), None, None)
+                    .enqueue_attempt(&prepared.message, Some(&prepared.record), None, None, None)
                     .await?;
                 let receipt = commit
                     .delivery_receipt

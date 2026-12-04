@@ -4249,8 +4249,42 @@ impl RuntimeHandle {
     }
 
     /// Register the native OperatorInput wait with no polling/recheck fallback.
-    pub async fn wait_work_item_for_event(&self, work_item_id: String, reason: String) -> Result<WorkItemRecord> {
-        anyhow::ensure!(!reason.trim().is_empty() && reason.len() <= 4096, "invalid event wait reason");
+    pub async fn wait_work_item_for_event(
+        &self,
+        work_item_id: String,
+        reason: String,
+    ) -> Result<WorkItemRecord> {
+        self.wait_work_item_without_recheck(
+            work_item_id,
+            reason,
+            super::WaitForWakeKind::OperatorInput,
+        )
+        .await
+    }
+
+    pub(crate) async fn wait_work_item_for_external_evidence(
+        &self,
+        work_item_id: String,
+        reason: String,
+    ) -> Result<WorkItemRecord> {
+        self.wait_work_item_without_recheck(
+            work_item_id,
+            reason,
+            super::WaitForWakeKind::ExternalEvidence,
+        )
+        .await
+    }
+
+    async fn wait_work_item_without_recheck(
+        &self,
+        work_item_id: String,
+        reason: String,
+        wake: super::WaitForWakeKind,
+    ) -> Result<WorkItemRecord> {
+        anyhow::ensure!(
+            !reason.trim().is_empty() && reason.len() <= 4096,
+            "invalid event wait reason"
+        );
         let _admission = self.execution_admission_lease()?;
         let agent_id = self.agent_id().await?;
         let mut mutation = self.begin_mutation().await?;
@@ -4258,16 +4292,34 @@ impl RuntimeHandle {
             return Err(RuntimeError::new(crate::runtime_error::RuntimeErrorDomain::Conflict,
                 "work_item_execution_active", "event wait cannot settle an active execution").into());
         }
-        let outcome = mutation.prepare_wait_for_outcome_with_id(
-            &agent_id, Some(work_item_id), super::WaitForWakeKind::OperatorInput,
-            None, reason, None, None,
-        ).await?;
+        let outcome = mutation
+            .prepare_wait_for_outcome_with_id(
+                &agent_id,
+                Some(work_item_id),
+                wake,
+                None,
+                reason,
+                None,
+                None,
+            )
+            .await?;
         let super::PrepareWaitForOutcome::Prepared(prepared) = outcome else {
-            anyhow::bail!("operator event wait did not produce a native wait transition");
+            anyhow::bail!("event wait did not produce a native wait transition");
         };
         let record = prepared.registration.work_item.clone().context("event wait missing WorkItem")?;
-        let commit = mutation.commit_wait_transition(crate::ids::audit_event_id(),
-            prepared.command.clone(), prepared.execution_protocol.clone(), prepared.expected_task.clone()).await?;
+        let execution = if wake == super::WaitForWakeKind::ExternalEvidence {
+            self.plan_control_external_wait(&record, &prepared.registration.condition.id)?
+        } else {
+            prepared.execution_protocol.clone()
+        };
+        let commit = mutation
+            .commit_wait_transition(
+                crate::ids::audit_event_id(),
+                prepared.command.clone(),
+                execution,
+                prepared.expected_task.clone(),
+            )
+            .await?;
         drop(mutation);
         self.apply_transition_commit(commit).await;
         Ok(record)
