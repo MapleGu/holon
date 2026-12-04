@@ -32,7 +32,11 @@ external-evidence wait through
 `POST /api/control/agents/{agent_id}/work-items/{work_item_id}/wait` with
 `expected_incarnation`, `reason`, and `wake: "external_evidence"`. Use the
 returned `blocked_by_wait_id` as `wait_id`. If `wake` is omitted, the endpoint
-continues to register an operator-input wait. Evidence delivery cannot trigger
+continues to register an operator-input wait. When the capability response
+includes `conditional_work_item_wait_revision: true`, the caller can also pass
+`expected_revision` from a WorkItem read. Holon returns a conflict if it no
+longer matches and leaves the existing wait intact. A delayed request cannot
+replace a wait registered at a newer revision. Evidence delivery cannot trigger
 that wait or a wait assigned to a different external trigger. The native
 `work_item_delivery` wake source has no Webhook registration to expire at
 startup. After a crash, an interrupted turn may resume only from the same

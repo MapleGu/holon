@@ -4258,21 +4258,25 @@ impl RuntimeHandle {
             work_item_id,
             reason,
             super::WaitForWakeKind::OperatorInput,
+            None,
         )
         .await
     }
 
-    pub(crate) async fn wait_work_item_for_external_evidence(
+    pub(crate) async fn wait_work_item_for_control(
         &self,
         work_item_id: String,
         reason: String,
+        external_evidence: bool,
+        expected_revision: Option<u64>,
     ) -> Result<WorkItemRecord> {
-        self.wait_work_item_without_recheck(
-            work_item_id,
-            reason,
-            super::WaitForWakeKind::ExternalEvidence,
-        )
-        .await
+        let wake = if external_evidence {
+            super::WaitForWakeKind::ExternalEvidence
+        } else {
+            super::WaitForWakeKind::OperatorInput
+        };
+        self.wait_work_item_without_recheck(work_item_id, reason, wake, expected_revision)
+            .await
     }
 
     async fn wait_work_item_without_recheck(
@@ -4280,6 +4284,7 @@ impl RuntimeHandle {
         work_item_id: String,
         reason: String,
         wake: super::WaitForWakeKind,
+        expected_revision: Option<u64>,
     ) -> Result<WorkItemRecord> {
         anyhow::ensure!(
             !reason.trim().is_empty() && reason.len() <= 4096,
@@ -4307,6 +4312,15 @@ impl RuntimeHandle {
             anyhow::bail!("event wait did not produce a native wait transition");
         };
         let record = prepared.registration.work_item.clone().context("event wait missing WorkItem")?;
+        // The prepared update is previous revision + 1. The wait transaction
+        // also checks that same previous revision before changing any wait.
+        if expected_revision.is_some_and(|revision| record.revision.checked_sub(1) != Some(revision)) {
+            return Err(RuntimeError::new(
+                crate::runtime_error::RuntimeErrorDomain::Conflict,
+                "work_item_wait_revision_conflict",
+                "work item changed before the wait could be registered",
+            ).into());
+        }
         let execution = if wake == super::WaitForWakeKind::ExternalEvidence {
             self.plan_control_external_wait(&record, &prepared.registration.condition.id)?
         } else {

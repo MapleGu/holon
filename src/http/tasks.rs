@@ -758,14 +758,12 @@ pub async fn wait_work_item(
             &agent_id,
             request.expected_incarnation.get(),
             move |runtime| async move {
-                match request.wake {
-                    Some(WorkItemWaitWake::ExternalEvidence) => {
-                        runtime
-                            .wait_work_item_for_external_evidence(work_item_id, reason)
-                            .await
-                    }
-                    None => runtime.wait_work_item_for_event(work_item_id, reason).await,
-                }
+                runtime.wait_work_item_for_control(
+                    work_item_id,
+                    reason,
+                    matches!(request.wake, Some(WorkItemWaitWake::ExternalEvidence)),
+                    request.expected_revision.map(std::num::NonZeroU64::get),
+                ).await
             },
         )
         .await
