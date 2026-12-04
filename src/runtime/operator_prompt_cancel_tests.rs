@@ -255,6 +255,9 @@ async fn prompt_cancel_races_actual_claim_without_double_winner() -> Result<()> 
                     assert!(claimed?);
                     assert_eq!(message_id, id);
                 }
+                CancelStatus::AbortRequested { .. } => {
+                    panic!("ordinary prompt cancellation must not abort a claimed run");
+                }
             }
         }
     }
