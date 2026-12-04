@@ -43,8 +43,9 @@ An accepted response contains `status: "accepted"`, `agent_id`, `incarnation`,
 `client_request_id`, `message_id`, and `work_item_id`. The receipt belongs to the
 original control principal, agent, and request key. Reusing the key with the
 same request returns the original IDs. Changing the payload or the binding
-returns a conflict. An unmatched wait or stale incarnation commits no message
-or receipt.
+returns a conflict. An unmatched wait, stale incarnation, or admission refusal
+commits no message or receipt. A stopped agent can accept the original request
+key after it is started.
 
 Recover using `GET /api/control/agents/{agent_id}/work-item-deliveries` with
 `client_request_id` in the query and `x-holon-expected-incarnation` in the

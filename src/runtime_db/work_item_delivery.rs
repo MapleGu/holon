@@ -6,12 +6,29 @@ use crate::domain::execution_protocol::{WorkItemExecutionRecord, WorkItemExecuti
 use crate::runtime::AgentMessageDeliveryService;
 use crate::runtime_error::{RuntimeError, RuntimeErrorDomain};
 use crate::types::{
-    AgentMessageDeliveryOutcome, MessageDeliverySurface, MessageEnvelope, WorkItemRecord,
-    WorkItemState,
+    AgentMessageDeliveryOutcome, AgentMessageDeliveryRejectionCode, MessageDeliverySurface,
+    MessageEnvelope, WorkItemRecord, WorkItemState,
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
+
+pub(super) fn rejection_error(
+    code: AgentMessageDeliveryRejectionCode,
+    diagnostic: &str,
+) -> RuntimeError {
+    use AgentMessageDeliveryRejectionCode as Rejection;
+    let (domain, code) = match code {
+        Rejection::MessageNotAuthorized => (RuntimeErrorDomain::Policy, "message_not_authorized"),
+        Rejection::AgentStopped => (RuntimeErrorDomain::Conflict, "agent_stopped"),
+        Rejection::AgentDeleting => (RuntimeErrorDomain::Conflict, "agent_deleting"),
+        Rejection::TargetNotFound | Rejection::AgentDeleted => {
+            (RuntimeErrorDomain::NotFound, "agent_not_found")
+        }
+        _ => (RuntimeErrorDomain::Conflict, "work_item_delivery_rejected"),
+    };
+    RuntimeError::new(domain, code, diagnostic)
+}
 
 pub(crate) fn wait_conflict() -> RuntimeError {
     RuntimeError::new(

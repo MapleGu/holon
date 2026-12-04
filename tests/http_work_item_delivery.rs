@@ -414,3 +414,55 @@ async fn work_item_delivery_denial_leaves_the_original_key_available() -> Result
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn work_item_delivery_can_retry_the_same_key_after_agent_start() -> Result<()> {
+    use holon::types::{AgentStatus, ControlAction};
+    let (host, base, server) = support::spawn_server().await?;
+    let runtime = host.default_runtime().await?;
+    runtime.control(ControlAction::Stop).await?;
+    wait_until(|| {
+        Ok(runtime
+            .storage()
+            .read_agent()?
+            .is_some_and(|agent| agent.status == AgentStatus::Stopped))
+    })
+    .await?;
+    let url = format!("{base}/api/control/agents/default/work-item-deliveries");
+    let client = Client::new();
+    let request = json!({
+        "client_request_id": "retry-after-start",
+        "expected_incarnation": 1,
+        "target": {"kind": "create", "objective": "Handle synthetic mail"},
+        "source": {"kind": "mail", "source_id": "mail-1"},
+        "text": "Synthetic external evidence"
+    });
+    let rejected = client.post(&url).json(&request).send().await?;
+    assert_eq!(
+        rejected.status(),
+        StatusCode::CONFLICT,
+        "{}",
+        rejected.text().await?
+    );
+    let receipt = okay(
+        client
+            .get(&url)
+            .header("x-holon-expected-incarnation", "1")
+            .query(&[("client_request_id", "retry-after-start")])
+            .send()
+            .await?,
+    )
+    .await?;
+    assert_eq!(receipt["status"], "not_found");
+    let started = client
+        .post(format!("{base}/api/control/agents/default/control"))
+        .json(&json!({"action":"start"}))
+        .send()
+        .await?;
+    assert!(started.status().is_success(), "{}", started.text().await?);
+    let accepted = okay(client.post(&url).json(&request).send().await?).await?;
+    assert_eq!(accepted["status"], "accepted");
+    host.shutdown().await?;
+    server.abort();
+    Ok(())
+}
