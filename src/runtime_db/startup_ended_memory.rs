@@ -355,6 +355,9 @@ fn startup_interruption_proof_material_tx(
         "SELECT length(CAST(data_json AS BLOB))+length(CAST(audit_event_id AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(kind AS BLOB))+length(CAST(created_at AS BLOB))+16 size FROM audit_events WHERE audit_event_id='audit:startup-interrupted-turn:'||?3 OR audit_event_id IN (SELECT 'audit:startup-interrupted-attempt:'||?1||':'||attempt_id FROM attempts)",
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(attempt_id AS BLOB))+length(CAST(source_identity_json AS BLOB))+COALESCE(length(CAST(terminal_outcome_id AS BLOB)),0)+length(CAST(lifecycle_state AS BLOB))+16 size FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id IN (SELECT attempt_id FROM attempts)",
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(outcome_id AS BLOB))+length(CAST(attempt_id AS BLOB)) size FROM execution_protocol_outcomes WHERE agent_id=?1 AND outcome_id IN (SELECT terminal_outcome_id FROM attempts)",
+        "SELECT length(CAST(payload_json AS BLOB))+length(CAST(delivery_id AS BLOB)) size FROM agent_message_deliveries WHERE target_agent_id=?1 AND message_id=?2 AND EXISTS(SELECT 1 FROM messages WHERE agent_id=?1 AND evidence_id=?2 AND json_extract(payload_json,'$.source_refs.execution_mode')='restricted_structured_output_only')",
+        "SELECT length(CAST(payload_json AS BLOB))+length(CAST(work_item_id AS BLOB)) size FROM execution_protocol_work_items WHERE agent_id=?1 AND work_item_id=(SELECT json_extract(payload_json,'$.work_item_id') FROM messages WHERE agent_id=?1 AND evidence_id=?2) AND EXISTS(SELECT 1 FROM messages WHERE agent_id=?1 AND evidence_id=?2 AND json_extract(payload_json,'$.source_refs.execution_mode')='restricted_structured_output_only')",
+
     ] {
         let (count, bytes): (usize,usize) = tx.query_row(
             &format!("WITH attempts AS ({attempts}) SELECT COUNT(*),COALESCE(SUM(size),0) FROM ({selection})"),
@@ -545,11 +548,13 @@ fn read_startup_interruption_tx(
     for (id, _) in ids {
         let (normalized_state,identity,generation,outcome_id,payload): (String,String,u64,Option<String>,String) = tx.query_row("SELECT lifecycle_state,source_identity_json,source_generation,terminal_outcome_id,payload_json FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2", params![key.agent_id,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         let attempt: ExecutionAttempt = serde_json::from_str(&payload)?;
+        let restricted_unknown=normalized_state=="settled" && super::work_item_delivery::unknown_startup_attempt_matches(
+            tx,&key.agent_id,&key.actual_dispatch_turn_id,&attempt,at)?;
+
         ensure!(
             attempt.agent_id == key.agent_id
                 && attempt.attempt_id == id
-                && normalized_state == "interrupted"
-                && attempt.state == ExecutionAttemptState::Interrupted
+                && ((normalized_state == "interrupted" && attempt.state == ExecutionAttemptState::Interrupted) || restricted_unknown)
                 && attempt.source_message_id.as_deref() == Some(invocation.message_id.as_str())
                 && serde_json::from_str::<
                     crate::domain::execution_protocol::ExecutionSourceIdentity,
@@ -584,7 +589,7 @@ fn read_startup_interruption_tx(
                 && outcome.attempt_id == id
                 && outcome.outcome_id == outcome_id
                 && outcome.created_at.parse::<DateTime<Utc>>()? == at
-                && interrupted_outcome_matches(&attempt, &outcome),
+                && (interrupted_outcome_matches(&attempt, &outcome) || restricted_unknown),
             "startup recovered outcome disagrees"
         );
         let recovery_audit_id =

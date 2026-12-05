@@ -74,19 +74,8 @@ impl RuntimeHandle {
         {
             return Ok(false);
         }
-        self.has_standalone_structured_binding(state, &binding.source_message_id, &binding.turn_id)
-    }
-
-    pub(crate) async fn is_standalone_structured_turn(
-        &self,
-        message_id: Option<&str>,
-        turn_id: Option<&str>,
-    ) -> Result<bool> {
-        let (Some(message_id), Some(turn_id)) = (message_id, turn_id) else {
-            return Ok(false);
-        };
-        let guard = self.inner.agent.lock().await;
-        self.has_standalone_structured_binding(&guard.state, message_id, turn_id)
+        Ok(self.has_standalone_structured_binding(state, &binding.source_message_id, &binding.turn_id)?
+            || self.has_restricted_delivery_binding(state, &binding.source_message_id, &binding.turn_id)?)
     }
 
     pub(crate) async fn complete_claimed_structured_prompt(

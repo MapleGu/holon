@@ -1590,6 +1590,44 @@ fn startup_operator_dispatch_uncertain_tx(
     )?)
 }
 
+/// Authorize only the exact native restricted unknown settlement derived in this view.
+pub(super) fn exact_restricted_unknown_startup_settle_tx(
+    tx: &Transaction<'_>,
+    scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
+    command: &crate::domain::execution_protocol::ExecutionProtocolCommand,
+) -> Result<bool> {
+    use crate::domain::execution_protocol::{
+        ExecutionAttemptState, ExecutionOutcome, ExecutionProtocolCommand, WorkItemOutcome,
+    };
+    let ExecutionProtocolCommand::Settle(settle) = command else {
+        return Ok(false);
+    };
+    let outcome = &settle.outcome;
+    if outcome.outcome_id != format!("outcome:restricted_output_unknown:{}", outcome.attempt_id)
+        || !matches!(&outcome.outcome, ExecutionOutcome::WorkItem(WorkItemOutcome::Pause { reason }) if reason == "restricted_output_acceptance_unknown")
+        || super::work_item_delivery::recovery_incarnation(tx, &scope.agent_id)?
+            != Some(scope.identity_incarnation)
+    {
+        return Ok(false);
+    }
+    let protocol = execution_protocol_repository::load_state_tx(tx, &scope.agent_id)?;
+    if !protocol
+        .attempts
+        .get(&outcome.attempt_id)
+        .is_some_and(|attempt| attempt.state == ExecutionAttemptState::Open)
+    {
+        return Ok(false);
+    }
+    let (derived, queue) = startup_claim_recovery_tx(
+        tx,
+        &scope.agent_id,
+        &outcome.attempt_id,
+        outcome.created_at.parse()?,
+        &BTreeMap::new(),
+    )?;
+    Ok(derived.as_ref() == Some(command) && queue.is_none())
+}
+
 fn startup_claim_recovery_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
@@ -1624,6 +1662,43 @@ fn startup_claim_recovery_tx(
     let Some(message_id) = source_message_id else {
         return Ok((None, None));
     };
+    // A restricted submit crossed the durable Turn barrier. Retire this exact
+    // attempt into Paused; Interrupt would make its WorkItem Runnable again.
+    let restricted_unknown = tx.query_row(
+        "SELECT m.payload_json FROM messages m WHERE m.agent_id=?1 AND m.message_id=?2",
+        params![agent_id,message_id],|row|row.get::<_,String>(0)).optional()?
+        .map(|payload|serde_json::from_str::<MessageEnvelope>(&payload)).transpose()?;
+    if let Some(message)=restricted_unknown.filter(super::work_item_delivery::is_restricted) {
+        let incarnation=super::work_item_delivery::recovery_incarnation(tx,agent_id)?.context("restricted startup identity missing")?;
+        let scope=super::work_item_delivery::restricted_scope(&message,incarnation)
+            .context("restricted startup scope missing")?;
+        scope.exact_message_for_recovery(tx)?;
+        let (_,_,delivery_id)=crate::runtime::AgentMessageDeliveryService::work_item_delivery_locator(
+            &scope.principal,agent_id,&scope.request_id)?;
+        let delivery=super::agent_message_delivery::delivery_by_id(tx,&delivery_id)?.context("restricted startup ledger missing")?;
+        if let Some(turn_id)=delivery.turn_id.as_deref() {
+            let turn=tx.query_row("SELECT payload_json FROM turn_records WHERE agent_id=?1 AND turn_id=?2",
+                params![agent_id,turn_id],|r|r.get::<_,String>(0)).optional()?
+                .map(|payload|serde_json::from_str::<TurnRecord>(&payload)).transpose()?;
+            if turn.as_ref().is_some_and(|turn| turn.external_side_effect_possible
+                && turn.input_message_ids.as_slice()==[message_id]
+                && turn.idle_input_batch.is_none() && turn.live_input_batches.is_empty()
+                && turn.current_work_item_id==message.work_item_id)
+                && delivery.activation_id.as_deref()==Some(attempt_id)
+                && state.work_items.get(&scope.work_item_id).is_some_and(|work|
+                    Some(work.source_revision) == attempt.admitted_fences.work_item_source_revision
+                    && matches!(&work.state, crate::domain::execution_protocol::WorkItemExecutionState::InFlight { attempt_id: id, .. } if id == attempt_id))
+                && matches!(&attempt.binding,ExecutionBinding::WorkItem {work_item_id}
+                    if Some(work_item_id)==message.work_item_id.as_ref()) {
+                use crate::domain::execution_protocol::{ExecutionProtocolCommand,SettleExecution,ExecutionOutcomeRecord,ExecutionOutcome,WorkItemOutcome};
+                return Ok((Some(ExecutionProtocolCommand::Settle(SettleExecution {
+                    outcome:ExecutionOutcomeRecord {outcome_id:format!("outcome:restricted_output_unknown:{attempt_id}"),
+                        attempt_id:attempt_id.into(),outcome:ExecutionOutcome::WorkItem(WorkItemOutcome::Pause {
+                            reason:"restricted_output_acceptance_unknown".into()}),created_at:recovered_at.to_rfc3339()},
+                })),None));
+            }
+        }
+    }
     let queue = tx
         .query_row(
             "SELECT payload_json FROM queue_entries WHERE agent_id = ?1 AND message_id = ?2",
@@ -2334,6 +2409,8 @@ impl RuntimeTransitionRepository<'_> {
         }
         if let Some(turn) = started_turn {
             upsert_turn_record_tx(tx, turn)?;
+            super::agent_message_delivery::bind_restricted_delivery_started_turn_tx(tx,&command.agent_state.record,turn,
+                self.input_scope.as_ref().map(|scope|scope.identity_incarnation).or(command.expected_incarnation).context("restricted StartedTurn incarnation missing")?)?;
         }
         inject_fault(command.fault, TransitionFaultPoint::AfterCanonicalWrites)?;
 
@@ -11831,6 +11908,27 @@ fn settle_released_http_turn_tx(
         |row| row.get(0),
     )?;
     let message: crate::types::MessageEnvelope = serde_json::from_str(&message)?;
+    if super::work_item_delivery::is_restricted(&message) {
+        let incarnation = super::conversation::active_agent_identity(tx, &turn.agent_id)?
+            .context("agent identity missing")?.agent_incarnation;
+        let scope = super::work_item_delivery::restricted_scope(&message, incarnation)
+            .context("restricted delivery scope missing")?;
+        scope.exact_message(tx)?;
+        let terminal=turn.terminal.as_ref().context("restricted delivery terminal missing")?;
+        anyhow::ensure!(turn.current_work_item_id.as_deref()==Some(scope.work_item_id.as_str())
+            && released.current_work_item_id==original.current_work_item_id
+            && turn.input_message_ids.as_slice()==[source] && turn.idle_input_batch.is_none()
+            && turn.live_input_batches.is_empty() && turn.produced_brief_ids.is_empty()
+            && ((matches!(terminal.kind,TurnTerminalKind::Completed | TurnTerminalKind::ProviderFailed)
+                && terminal.no_brief_reason==Some(crate::types::TurnNoBriefReason::StructuredOutputOnly)
+                && record.status==QueueEntryStatus::Processed)
+                || (terminal.kind==TurnTerminalKind::Aborted
+                && terminal.reason.as_deref().is_some_and(|reason| reason==crate::runtime::restricted_work_item_delivery::CANCELLED || reason==crate::runtime::restricted_work_item_delivery::NO_SUBMISSION)
+                && terminal.no_brief_reason==Some(crate::types::TurnNoBriefReason::Aborted)
+                && record.status==QueueEntryStatus::Aborted)), "restricted delivery terminal mismatch");
+        super::conversation::settle_turn_result_tx(tx,&turn.agent_id,&turn.turn_id,terminal.completed_at)?;
+        return Ok(());
+    }
     anyhow::ensure!(
         message.kind == crate::types::MessageKind::OperatorPrompt
             && message.delivery_surface

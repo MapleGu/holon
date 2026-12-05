@@ -38,6 +38,11 @@ pub(crate) fn stopped_run_proof_material_tx(
     for selection in [
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(evidence_id AS BLOB)) size FROM messages WHERE agent_id=?1 AND message_id IN (SELECT id FROM sources)",
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(message_id AS BLOB)) size FROM queue_entries WHERE agent_id=?1 AND message_id IN (SELECT id FROM sources)",
+        // Exact restricted Stop proof additionally reads identity, ledger and Work execution.
+        "SELECT length(CAST(payload_json AS BLOB)) size FROM agent_identities WHERE agent_id=?1",
+        "SELECT length(CAST(payload_json AS BLOB)) size FROM agent_message_deliveries WHERE target_agent_id=?1 AND message_id IN (SELECT id FROM sources)",
+        "SELECT length(CAST(payload_json AS BLOB)) size FROM execution_protocol_work_items WHERE agent_id=?1 AND work_item_id IN (SELECT json_extract(payload_json,'$.binding.work_item_id') FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id IN (SELECT attempt_id FROM attempts))",
+
         // records_by_ids reads declared Turn IDs globally before validating
         // their original owner, so count foreign/corrupt rows as well.
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(turn_id AS BLOB)) size FROM turn_records WHERE turn_id IN (SELECT id FROM turns)",

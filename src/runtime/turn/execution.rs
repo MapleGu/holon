@@ -592,21 +592,17 @@ impl RuntimeHandle {
         duration_ms: u64,
         persist_terminal: bool,
     ) -> Result<Option<AgentLoopOutcome>> {
-        if !caller_retries || provider_attempt_timeline(error).is_none() {
-            return Ok(None);
-        }
+        if !caller_retries {return Ok(None);}
         {
-            let guard = self.inner.agent.lock().await;
-            let state = &guard.state;
-            if state.current_work_item_id.is_some()
-                || state.current_turn_work_item_id.is_some()
-                || !state.current_execution_binding.as_ref().is_some_and(|binding| {
-                    binding.work_item_id.is_none()
-                        && matches!(binding.owner, Some(crate::types::TurnOwner::Conversation { .. }))
-                })
-            {
-                return Ok(None);
-            }
+            let guard=self.inner.agent.lock().await;
+            let state=&guard.state;
+            let restricted=if let Some(binding)=state.current_execution_binding.as_ref() {
+                self.has_restricted_delivery_binding(state,&binding.source_message_id,&binding.turn_id)?
+            } else {false};
+            let standalone=state.current_work_item_id.is_none() && state.current_turn_work_item_id.is_none()
+                && state.current_execution_binding.as_ref().is_some_and(|binding|binding.work_item_id.is_none()
+                    && matches!(binding.owner,Some(crate::types::TurnOwner::Conversation {..})));
+            if !restricted && (!standalone || provider_attempt_timeline(error).is_none()) {return Ok(None);}
         }
         let terminal = self
             .persist_turn_terminal_record(
@@ -646,6 +642,16 @@ impl RuntimeHandle {
         side_effect_boundary_crossed: bool,
         persist_terminal: bool,
     ) -> Result<Option<AgentLoopOutcome>> {
+        // A restricted native delivery cannot delegate retries to a new message.
+        // Its authenticated caller owns retry/acceptance and the original ledger.
+        let restricted_owned={let guard=self.inner.agent.lock().await;
+            if let Some(binding)=guard.state.current_execution_binding.as_ref() {
+                self.has_restricted_delivery_binding(&guard.state,&binding.source_message_id,&binding.turn_id)?
+            } else {false}};
+        if restricted_owned {
+            return self.maybe_finish_caller_owned_provider_failure(true,error,duration_ms,persist_terminal).await;
+        }
+
         if crate::provider::is_dispatch_guard_rejected(error) {
             return Ok(None);
         }

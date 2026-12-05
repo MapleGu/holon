@@ -238,7 +238,7 @@ fn prove_committed_control_stop_for_run_in<'view>(
             && queue.updated_at == receipt.committed_at,
         "original Stop queue terminal facts disagree"
     );
-    let attempt = if let Some(activation_id) = original.activation_id {
+    let (attempt, restricted_unknown) = if let Some(activation_id) = original.activation_id {
         let initialized: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM execution_protocol_partitions WHERE agent_id=?1)",
             [original.agent_id],
@@ -246,11 +246,34 @@ fn prove_committed_control_stop_for_run_in<'view>(
         )?;
         ensure!(initialized, "original Stop attempt partition is missing");
         let attempt = load_stopped_attempt(connection, original.agent_id, activation_id)?;
-        let outcome_id = format!(
-            "control:{}:interrupt:{activation_id}",
-            digest(&serde_json::to_value(key)?)?
-        );
-        let outcome = load_stopped_outcome(connection, original.agent_id, &outcome_id)?;
+        let actual_turn: Option<String> = connection
+            .query_row(
+                "SELECT turn_id FROM turn_records WHERE agent_id=?1 AND run_id=?2",
+                params![original.agent_id, original.run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let restricted_unknown = if let Some(turn) = actual_turn.as_deref() {
+            super::super::work_item_delivery::unknown_stopped_attempt_matches(
+                connection,
+                original.agent_id,
+                turn,
+                &attempt,
+                receipt.committed_at,
+            )?
+        } else {
+            false
+        };
+        let outcome_id = if restricted_unknown {
+            format!("outcome:restricted_output_unknown:{activation_id}")
+        } else {
+            format!(
+                "control:{}:interrupt:{activation_id}",
+                digest(&serde_json::to_value(key)?)?
+            )
+        };
+        let outcome = load_stopped_outcome(connection, original.agent_id, &outcome_id)
+            .with_context(|| format!("original Stop outcome missing or invalid: {outcome_id}"))?;
         ensure!(
             attempt.agent_id == original.agent_id
                 && attempt.source_message_id.as_deref() == Some(source.id.as_str())
@@ -258,23 +281,31 @@ fn prove_committed_control_stop_for_run_in<'view>(
                     .run_id
                     .as_deref()
                     .is_none_or(|run| run == original.run_id)
-                && attempt.state == ExecutionAttemptState::Interrupted
+                && attempt.state
+                    == if restricted_unknown {
+                        ExecutionAttemptState::Settled
+                    } else {
+                        ExecutionAttemptState::Interrupted
+                    }
                 && attempt.terminal_outcome_id.as_deref() == Some(outcome_id.as_str())
                 && attempt.terminal_at.as_deref()
                     == Some(receipt.committed_at.to_rfc3339().as_str())
                 && outcome.attempt_id == activation_id
                 && outcome.created_at == receipt.committed_at.to_rfc3339()
-                && receipt
-                    .outcome
-                    .interrupted_attempt_ids
-                    .iter()
-                    .any(|id| id == activation_id),
+                && (restricted_unknown
+                    || receipt
+                        .outcome
+                        .interrupted_attempt_ids
+                        .iter()
+                        .any(|id| id == activation_id)),
             "original Stop attempt terminal facts disagree"
         );
-        validate_interrupted_pair(&attempt, &outcome)?;
-        Some(attempt)
+        if !restricted_unknown {
+            validate_interrupted_pair(&attempt, &outcome)?;
+        }
+        (Some(attempt), restricted_unknown)
     } else {
-        None
+        (None, false)
     };
     // Validate every receipt-declared Turn, including claim-only cases;
     // a missing declared Turn must not masquerade as an unstarted run.
@@ -312,10 +343,11 @@ fn prove_committed_control_stop_for_run_in<'view>(
                     .is_some_and(|terminal| terminal.kind == TurnTerminalKind::Interrupted
                         && terminal.reason.as_deref() == Some("agent_stopped")
                         && terminal.completed_at == receipt.committed_at)
-                && attempt.as_ref().is_none_or(|attempt| attempt
-                    .turn_id
-                    .as_deref()
-                    .is_none_or(|id| id == turn.turn_id)),
+                && (restricted_unknown
+                    || attempt.as_ref().is_none_or(|attempt| attempt
+                        .turn_id
+                        .as_deref()
+                        .is_none_or(|id| id == turn.turn_id))),
             "original Stop Turn terminal facts disagree"
         );
     } else {

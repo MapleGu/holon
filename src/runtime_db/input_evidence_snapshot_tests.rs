@@ -3955,3 +3955,64 @@ fn read_only_input_preparation_plans_only_missing_fixed_members() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn cleanup_rejects_ordinary_or_forged_unknown_pause_settlements() -> Result<()> {
+    use crate::domain::execution_protocol::{
+        ExecutionOutcome, ExecutionOutcomeRecord, ExecutionProtocolCommand, SettleExecution,
+        WorkItemOutcome,
+    };
+    let (_dir, db) = fresh()?;
+    let attempt = claim_only_attempt(&db)?;
+    db.transaction(|tx| {
+        let mut proof = ExistingAdmissionInputProof::prepare_tx(
+            tx,
+            &scope(),
+            BTreeSet::from([Key::new(Family::Attempt, &attempt.attempt_id)]),
+            BTreeSet::new(),
+        )?;
+        let original_allowed = proof.allowed.clone();
+        for (outcome_id, reason) in [
+            (
+                "ordinary-outcome".to_owned(),
+                "restricted_output_acceptance_unknown",
+            ),
+            (
+                format!("outcome:restricted_output_unknown:{}", attempt.attempt_id),
+                "work_item_delivery_settled",
+            ),
+            (
+                format!("outcome:restricted_output_unknown:{}", attempt.attempt_id),
+                "restricted_output_acceptance_unknown",
+            ),
+        ] {
+            let command = ExecutionProtocolCommand::Settle(SettleExecution {
+                outcome: ExecutionOutcomeRecord {
+                    outcome_id,
+                    attempt_id: attempt.attempt_id.clone(),
+                    outcome: ExecutionOutcome::WorkItem(WorkItemOutcome::Pause {
+                        reason: reason.into(),
+                    }),
+                    created_at: time().to_rfc3339(),
+                },
+            });
+            assert!(
+                proof.allow_execution_recovery_tx(tx, &command).is_err(),
+                "ordinary admission cannot acquire restricted unknown settlement authority"
+            );
+            assert_eq!(proof.allowed, original_allowed);
+        }
+        assert!(proof
+            .allow_execution_recovery_tx(
+                tx,
+                &ExecutionProtocolCommand::Admit(Box::new(
+                    crate::domain::execution_protocol::AdmitExecution {
+                        attempt: attempt.clone()
+                    }
+                ))
+            )
+            .is_err());
+        assert_eq!(proof.allowed, original_allowed);
+        Ok(())
+    })
+}

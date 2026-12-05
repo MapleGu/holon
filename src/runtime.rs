@@ -160,6 +160,7 @@ mod managed_timers;
 mod operator_prompt_cancel;
 mod work_item_delivery;
 mod work_item_delivery_finish;
+mod restricted_work_item_delivery_finish;
 mod wake_matching;
 mod work_reads;
 pub use work_reads::OwnedWorkItemsRead;
@@ -1402,7 +1403,41 @@ fn execution_protocol_settlement_transition_from_facts(
             return Ok(transition);
         }
     }
-    if record.status != QueueEntryStatus::Processed {
+    if terminal_turn.is_some_and(|turn|turn.external_side_effect_possible
+            && !turn.terminal.as_ref().is_some_and(|terminal|terminal.kind==TurnTerminalKind::Completed
+                && terminal.no_brief_reason==Some(TurnNoBriefReason::StructuredOutputOnly)))
+        && storage.read_message_by_id(&record.message_id)?.is_some_and(|message|crate::runtime_db::work_item_delivery::is_restricted(&message))
+        && matches!(attempt.binding,ExecutionBinding::WorkItem {..}) {
+        let turn=terminal_turn.context("restricted unknown terminal missing")?;
+        let source=storage.read_message_by_id(&record.message_id)?.context("restricted unknown source missing")?;
+        anyhow::ensure!(turn.agent_id==record.agent_id && turn.current_work_item_id==source.work_item_id
+            && turn.input_message_ids.as_slice()==[record.message_id.as_str()]
+            && turn.trigger.as_ref().and_then(|trigger|trigger.message_id.as_deref())==Some(record.message_id.as_str())
+            && turn.idle_input_batch.is_none() && turn.live_input_batches.is_empty(),"restricted unknown terminal source changed");
+        runtime_db.read_for_preparation(|tx| {
+            let identity=crate::runtime_db::conversation::active_agent_identity(tx,&record.agent_id)?.context("restricted unknown identity missing")?;
+            let scope=crate::runtime_db::work_item_delivery::restricted_scope(&source,identity.agent_incarnation).context("restricted unknown scope missing")?;
+            scope.exact_message(tx)?;
+            let (_,_,id)=AgentMessageDeliveryService::work_item_delivery_locator(&scope.principal,&scope.agent,&scope.request_id)?;
+            let delivery=crate::runtime_db::agent_message_delivery::delivery_by_id(tx,&id)?.context("restricted unknown ledger missing")?;
+            anyhow::ensure!(delivery.activation_id.as_deref()==Some(attempt.attempt_id.as_str())
+                && delivery.turn_id.as_deref()==Some(turn.turn_id.as_str()),"restricted unknown dispatch binding changed");
+            Ok(())
+        })?;
+        return Ok(crate::runtime_db::transitions::ExecutionProtocolTransition {bootstrap:None,
+            commands:vec![ExecutionProtocolCommand::Settle(SettleExecution {outcome:ExecutionOutcomeRecord {
+                outcome_id:format!("outcome:restricted_output_unknown:{}",attempt.attempt_id),attempt_id:attempt.attempt_id.clone(),
+                outcome:ExecutionOutcome::WorkItem(WorkItemOutcome::Pause {reason:"restricted_output_acceptance_unknown".into()}),
+                created_at:record.updated_at.to_rfc3339(),
+            }})]});
+    }
+    let restricted_cancel = record.status == QueueEntryStatus::Aborted
+        && terminal_turn.is_some_and(|turn| turn.terminal.as_ref().is_some_and(|terminal|
+            terminal.reason.as_deref().is_some_and(|reason| reason == restricted_work_item_delivery::CANCELLED
+                || reason == restricted_work_item_delivery::NO_SUBMISSION)))
+        && storage.read_message_by_id(&record.message_id)?.is_some_and(|message|
+            crate::runtime_db::work_item_delivery::is_restricted(&message));
+    if record.status != QueueEntryStatus::Processed && !restricted_cancel {
         return Ok(interrupted("runtime_interrupted"));
     }
     let Some(message) = storage.read_message_by_id(&record.message_id)? else {
@@ -5974,7 +6009,7 @@ impl RuntimeHandle {
                 matches!(transition.terminal.kind, TurnTerminalKind::Completed | TurnTerminalKind::BaselineOverBudget | TurnTerminalKind::ProviderFailedNeedsRecovery | TurnTerminalKind::ProviderFailed)
                     && transition.provider_recovery_message.is_none()
                     || (transition.terminal.kind == TurnTerminalKind::Aborted
-                        && transition.terminal.reason.as_deref() == Some(claimed_prompt_abort::CLAIMED_PROMPT_ABORT)
+                        && transition.terminal.reason.as_deref().is_some_and(claimed_prompt_abort::is_structured_cancel)
                         && transition.provider_recovery_message.is_none())
             })
             && self.restricted_tool_allowlist().await?
@@ -5982,7 +6017,13 @@ impl RuntimeHandle {
         {
             self.inner.storage.read_message_by_id(&record.message_id)?
                 .is_some_and(|source| source.kind == MessageKind::OperatorPrompt
-                    && source.delivery_surface == Some(crate::types::MessageDeliverySurface::HttpControlPrompt))
+                    && source.delivery_surface == Some(crate::types::MessageDeliverySurface::HttpControlPrompt)
+                    || (crate::runtime_db::work_item_delivery::is_restricted(&source)
+                        && terminal_transition.is_some_and(|t|
+                            matches!(t.terminal.kind,TurnTerminalKind::Completed | TurnTerminalKind::ProviderFailed)
+                                && t.terminal.no_brief_reason == Some(TurnNoBriefReason::StructuredOutputOnly)
+                            || t.terminal.kind == TurnTerminalKind::Aborted
+                                && t.terminal.reason.as_deref().is_some_and(|reason| reason == restricted_work_item_delivery::CANCELLED || reason == restricted_work_item_delivery::NO_SUBMISSION))))
         } else {
             false
         };
@@ -7235,20 +7276,25 @@ impl RuntimeHandle {
             }
             Err(err) => {
                 let aborted = err.downcast_ref::<CurrentRunAborted>().cloned();
+                let restricted_unknown = crate::runtime_db::work_item_delivery::is_restricted(message)
+                    && if let Some(turn_id)=self.agent_state().await?.current_turn_id.as_deref() {
+                        self.inner.storage.read_turn_by_id(turn_id)?.is_some_and(|turn|turn.external_side_effect_possible)
+                    } else {false};
+
                 let (terminal, queue_status, mut audit_events, failure_artifacts) = if let Some(
                     aborted,
                 ) =
                     aborted.as_ref()
                 {
                     (
-                        if aborted.reason == claimed_prompt_abort::CLAIMED_PROMPT_ABORT {
+                        if claimed_prompt_abort::is_structured_cancel(&aborted.reason) {
                             self.build_turn_aborted_record(&aborted.reason, None,
                                 u64::try_from(processing_started.elapsed().as_millis()).unwrap_or(u64::MAX)).await
                         } else {
                             self.build_turn_interrupted_record(&aborted.reason, None,
                                 u64::try_from(processing_started.elapsed().as_millis()).unwrap_or(u64::MAX)).await
                         },
-                        if aborted.reason == claimed_prompt_abort::CLAIMED_PROMPT_ABORT {
+                        if claimed_prompt_abort::is_structured_cancel(&aborted.reason) || restricted_unknown {
                             QueueEntryStatus::Aborted
                         } else { QueueEntryStatus::Interrupted },
                         vec![AuditEvent::legacy(
@@ -7450,13 +7496,17 @@ impl RuntimeHandle {
             }
         };
         {
+            let queue_status=if terminal_transition.terminal.kind==TurnTerminalKind::Aborted
+                && terminal_transition.terminal.reason.as_deref()==Some(restricted_work_item_delivery::NO_SUBMISSION) {
+                QueueEntryStatus::Aborted
+            } else {QueueEntryStatus::Processed};
             let settlement = self
                 .commit_queue_terminal_settlement_resilient(
                     QueueEntryRecord {
                         message_id: message.id.clone(),
                         agent_id: message.agent_id.clone(),
                         priority: message.priority.clone(),
-                        status: QueueEntryStatus::Processed,
+                        status: queue_status.clone(),
                         created_at: message.created_at,
                         updated_at: Utc::now(),
                     },
@@ -7465,7 +7515,7 @@ impl RuntimeHandle {
                         serde_json::json!({
                             "message_id": message.id,
                             "message_kind": message.kind,
-                            "status": QueueEntryStatus::Processed,
+                            "status": queue_status,
                         }),
                     )],
                     &terminal_transition,
@@ -8728,3 +8778,4 @@ pub(crate) mod structured_turn_settlement;
 mod structured_tool_completion;
 
 pub(crate) mod claimed_prompt_abort;
+pub(crate) mod restricted_work_item_delivery;
