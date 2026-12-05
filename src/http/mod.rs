@@ -125,6 +125,7 @@ mod types;
 mod unread;
 mod web;
 mod work_item_delivery;
+mod work_item_delivery_finish;
 mod workspace_files;
 pub(crate) use desktop::{DesktopCapabilities, RevealFileRequest};
 pub(crate) use tailscale_serve::TailscaleServeStatus;
@@ -644,6 +645,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/agents/{agent_id}/worktree-summary",
             get(state::worktree_summary),
+        )
+        .route(
+            "/control/agents/{agent_id}/work-items/{work_item_id}/finish-delivery",
+            post(work_item_delivery_finish::post),
         )
         .route("/control/agents/{agent_id}/prompt-receipt", get(operator_prompt_receipts::get))
         .route(

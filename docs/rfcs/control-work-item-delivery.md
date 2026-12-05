@@ -65,3 +65,68 @@ only proves queue admission. Execution and result evidence are read through
 Holon's turn and WorkItem APIs.
 
 The control runtime capability response advertises `work_item_deliveries: true`.
+
+## Conditional technical finish
+
+`conditional_work_item_delivery_finish: true` advertises
+`POST /api/control/agents/{agent_id}/work-items/{work_item_id}/finish-delivery`.
+This is a control-principal operation for a delivered technical WorkItem. It
+never asserts completion of an application's business Work and never calls the
+ordinary WorkItem completion route (which may cancel waits).
+
+The strict request object contains `client_request_id` (the original delivery
+key), `expected_incarnation`, `expected_revision` (the observed WorkItem
+revision), `message_id`, and `turn_id`. The expected revision must also match
+`ExecutionAttempt.admitted_fences.work_item_source_revision`; advancing the
+WorkItem objective or any other revision after the original attempt does not
+make its old message/turn proof current. All identities must bind to the same
+accepted WorkItem delivery owned by the authenticated control principal. The
+specified turn must be the latest WorkItem turn, completed successfully and
+canonically settled, and have exactly one input: the specified message. Turns
+with multiple inputs fail closed because a single delivery cannot prove the
+whole turn result. Native settlement requires the consumed delivery, its exact
+settled attempt and `work_item_delivery_settled` outcome, and a bound Result
+Brief; it does not use the structured HTTP conversation result marker. An
+original turn binding retained without a current run may be released only
+when it matches that exact message, turn, and attempt. A focus changed by
+`pick_work_item` with another turn/binding is rejected without State writes.
+The WorkItem must be open and its execution paused because that evidence
+delivery settled. The transaction rejects active waits,
+continuations, runs, queued inputs, subsequent deliveries for that WorkItem,
+changed revision or identity, and an outstanding/failed/recovery target
+execution. Other WorkItems on the same agent do not block this technical finish. No wait is cancelled.
+
+Success returns `status: "finished"`, `agent_id`, `incarnation`,
+`client_request_id`, `work_item_id`, `message_id`, `turn_id`, and the completed
+`revision`. The native completion brief explicitly records technical delivery
+settlement, not business completion. The immutable finish receipt is committed
+with the WorkItem, execution state and completion evidence in
+`work_item_delivery_finish_receipts` (migration 110). Audit events are
+observability only: audit retention cannot delete the receipt. Explicit Agent
+archive/purge includes the receipt table; incarnation changes reject old proofs.
+Repeating the exact request returns the original receipt, including after concurrent lock waits and
+restart, without another completion or brief. Changing any bound field
+conflicts. A conflict returns HTTP 409 and changes nothing. Clients must retain the original request fields
+when the POST result is unknown; a different revision is not a retry.
+
+Example (synthetic IDs; principal comes from authentication, never the body):
+
+```http
+POST /api/control/agents/default/work-items/synthetic-work/finish-delivery
+Content-Type: application/json
+
+{"client_request_id":"synthetic-request","expected_incarnation":1,"expected_revision":1,"message_id":"synthetic-message","turn_id":"synthetic-turn"}
+```
+
+```json
+{"status":"finished","agent_id":"default","incarnation":1,"client_request_id":"synthetic-request","work_item_id":"synthetic-work","message_id":"synthetic-message","turn_id":"synthetic-turn","revision":2}
+```
+
+The exact replay is HTTP 200 with this stored receipt. Invalid or stale proof
+returns HTTP 409 (`work_item_delivery_finish_conflict`; incarnation guard errors
+retain their existing code). Unauthorized control requests return HTTP 401.
+Unknown JSON fields or a mismatched JSON type return HTTP 422 through `ApiJson`;
+invalid identity values, zero guards, or `expected_revision == u64::MAX` return
+HTTP 400.
+A receipt insert failure rolls back all finish writes, so a later exact retry
+can safely perform the original completion.

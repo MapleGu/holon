@@ -159,6 +159,7 @@ mod waiting;
 mod managed_timers;
 mod operator_prompt_cancel;
 mod work_item_delivery;
+mod work_item_delivery_finish;
 mod wake_matching;
 mod work_reads;
 pub use work_reads::OwnedWorkItemsRead;
