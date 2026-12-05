@@ -1223,7 +1223,7 @@ pub async fn conditional_work_item_capabilities(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     Ok(Json(
-        json!({"conditional_work_item_create": true, "conditional_work_item_event_wait": true, "conditional_work_item_wait_revision": true, "conditional_work_item_complete": true, "work_item_deliveries": true}),
+        json!({"conditional_work_item_create": true, "conditional_work_item_event_wait": true, "conditional_work_item_wait_revision": true, "conditional_work_item_complete": true, "work_item_deliveries": true, "work_item_delivery_images": true}),
     ))
 }
 
@@ -2031,9 +2031,9 @@ pub async fn control_prompt(
 }
 
 #[derive(Debug)]
-struct MaterializedControlPrompt {
-    text: String,
-    created_paths: Vec<std::path::PathBuf>,
+pub(super) struct MaterializedControlPrompt {
+    pub(super) text: String,
+    pub(super) created_paths: Vec<std::path::PathBuf>,
 }
 
 fn control_prompt_text_with_attachments(
@@ -2041,9 +2041,25 @@ fn control_prompt_text_with_attachments(
     request: ControlPromptRequest,
     max_attachment_bytes: u64,
 ) -> Result<MaterializedControlPrompt> {
-    if request.attachments.is_empty() {
+    materialize_control_attachments(
+        agent_home,
+        request.text,
+        request.attachments,
+        max_attachment_bytes,
+        request.client_request_id.as_deref(),
+    )
+}
+
+pub(super) fn materialize_control_attachments(
+    agent_home: &std::path::Path,
+    mut text: String,
+    attachments: Vec<ControlPromptAttachment>,
+    max_attachment_bytes: u64,
+    stable_request_id: Option<&str>,
+) -> Result<MaterializedControlPrompt> {
+    if attachments.is_empty() {
         return Ok(MaterializedControlPrompt {
-            text: request.text,
+            text,
             created_paths: Vec::new(),
         });
     }
@@ -2052,11 +2068,9 @@ fn control_prompt_text_with_attachments(
     std::fs::create_dir_all(&inbox)
         .with_context(|| format!("create media inbox at {}", inbox.display()))?;
 
-    let stable_request_id = request.client_request_id.clone();
-    let mut text = request.text;
     let mut created_paths = Vec::new();
     let materialization = (|| -> Result<()> {
-        for (index, attachment) in request.attachments.into_iter().enumerate() {
+        for (index, attachment) in attachments.into_iter().enumerate() {
             let position = index + 1;
             match attachment {
                 ControlPromptAttachment::Image(ControlPromptImageAttachment {
@@ -2079,7 +2093,7 @@ fn control_prompt_text_with_attachments(
                         name.as_deref(),
                         extension,
                         bytes,
-                        stable_request_id.as_deref(),
+                        stable_request_id,
                     )?;
                     created_paths.extend(written.created_path);
                     append_attachment_separator(&mut text);
@@ -2109,7 +2123,7 @@ fn control_prompt_text_with_attachments(
                         name.as_deref(),
                         &extension,
                         bytes,
-                        stable_request_id.as_deref(),
+                        stable_request_id,
                     )?;
                     created_paths.extend(written.created_path);
                     append_attachment_separator(&mut text);
@@ -2230,7 +2244,7 @@ fn write_control_prompt_attachment(
     })
 }
 
-fn remove_materialized_control_prompt_attachments(paths: &[std::path::PathBuf]) {
+pub(super) fn remove_materialized_control_prompt_attachments(paths: &[std::path::PathBuf]) {
     for path in paths {
         let _ = std::fs::remove_file(path);
     }

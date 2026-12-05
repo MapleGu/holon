@@ -384,12 +384,16 @@ async fn work_item_delivery_denial_leaves_the_original_key_available() -> Result
         "expected_incarnation": 1,
         "target": {"kind": "create", "objective": "Handle synthetic mail"},
         "source": {"kind": "mail", "source_id": "mail-1"},
-        "text": "Synthetic external evidence"
+        "text": "Synthetic external evidence",
+        "attachments": [{"kind":"image", "media_type":"image/png", "data_base64":"iVBORw0KGgo=", "name":"synthetic-denied.png"}]
     });
     assert_eq!(
         client.post(&url).json(&request).send().await?.status(),
         StatusCode::FORBIDDEN
     );
+    let runtime = host.default_runtime().await?;
+    let inbox = runtime.storage().data_dir().join("media").join("inbox");
+    assert_eq!(std::fs::read_dir(&inbox)?.count(), 0);
     let lookup = okay(
         client
             .get(&url)
@@ -410,6 +414,7 @@ async fn work_item_delivery_denial_leaves_the_original_key_available() -> Result
     relations.upsert_message_policy(&allow)?;
     let accepted = okay(client.post(&url).json(&request).send().await?).await?;
     assert_eq!(accepted["status"], "accepted");
+    assert_eq!(std::fs::read_dir(inbox)?.count(), 1);
     host.shutdown().await?;
     server.abort();
     Ok(())
@@ -463,6 +468,130 @@ async fn work_item_delivery_can_retry_the_same_key_after_agent_start() -> Result
     let accepted = okay(client.post(&url).json(&request).send().await?).await?;
     assert_eq!(accepted["status"], "accepted");
     host.shutdown().await?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_item_delivery_keeps_one_external_evidence_image_across_retry_and_restart()
+-> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use holon::provider::{
+        AgentProvider, ConversationMessage, ProviderTurnRequest, ProviderTurnResponse,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct CaptureImages(Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl AgentProvider for CaptureImages {
+        async fn complete_turn(
+            &self,
+            request: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(
+                    request
+                        .conversation
+                        .iter()
+                        .filter_map(|message| match message {
+                            ConversationMessage::UserImage { data_base64, .. } => {
+                                Some(data_base64.to_string())
+                            }
+                            _ => None,
+                        }),
+                );
+            StubProvider::new("synthetic result")
+                .complete_turn(request)
+                .await
+        }
+    }
+
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1cQAAAAASUVORK5CYII=";
+    let fixture = TestConfigBuilder::new().build();
+    let config = fixture.config().clone();
+    let provider = Arc::new(CaptureImages::default());
+    let host = RuntimeHost::new_with_provider(config.clone(), provider.clone())?;
+    attach_default_workspace(&host).await?;
+    let (base, server) = spawn_server_for_host(host.clone()).await?;
+    let client = Client::new();
+    let path = "/api/control/agents/default/work-item-deliveries";
+    let request = json!({
+        "client_request_id": "service-request-with-image",
+        "expected_incarnation": 1,
+        "target": {"kind": "create", "objective": "Read synthetic image evidence"},
+        "source": {"kind": "mail", "source_id": "image-source"},
+        "text": "Synthetic email contains an image",
+        "attachments": [{"kind": "image", "name": "synthetic-evidence.png", "media_type": "image/png", "data_base64": image}],
+    });
+    let (response, duplicate) = tokio::try_join!(
+        client.post(format!("{base}{path}")).json(&request).send(),
+        client.post(format!("{base}{path}")).json(&request).send(),
+    )?;
+    let accepted = okay(response).await?;
+    assert_eq!(okay(duplicate).await?, accepted);
+    let message = accepted["message_id"].as_str().unwrap();
+    let work_item = accepted["work_item_id"].as_str().unwrap();
+    let runtime = host.default_runtime().await?;
+    let inbox = runtime.storage().data_dir().join("media").join("inbox");
+    let files = std::fs::read_dir(&inbox)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1);
+    let saved_image = files[0].path();
+    assert_eq!(std::fs::read(&saved_image)?, STANDARD.decode(image)?);
+    let stored = runtime.storage().read_message_by_id(message)?.unwrap();
+    assert_eq!(stored.authority_class, AuthorityClass::ExternalEvidence);
+    assert_eq!(stored.work_item_id.as_deref(), Some(work_item));
+    let mut changed = request.clone();
+    changed["attachments"][0]["data_base64"] = json!("AA==");
+    assert_eq!(
+        client
+            .post(format!("{base}{path}"))
+            .json(&changed)
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read_dir(&inbox)?.count(), 1);
+    wait_until(|| {
+        Ok(runtime.storage().read_recent_turns(20)?.iter().any(|turn| {
+            turn.terminal.is_some() && turn.input_message_ids.iter().any(|id| id == message)
+        }))
+    })
+    .await?;
+    let captured = provider.0.lock().unwrap().clone();
+    assert_eq!(
+        captured,
+        vec![image],
+        "the execution must pass the exact image to the model once"
+    );
+    host.shutdown().await?;
+    server.abort();
+    drop(runtime);
+    drop(host);
+
+    let restarted = RuntimeHost::new_with_provider(config, provider)?;
+    let (base, server) = spawn_server_for_host(restarted.clone()).await?;
+    let replay = client
+        .post(format!("{base}{path}"))
+        .json(&request)
+        .send()
+        .await?;
+    assert_eq!(okay(replay).await?, accepted);
+    assert_eq!(std::fs::read_dir(&inbox)?.count(), 1);
+    assert_eq!(std::fs::read(saved_image)?, STANDARD.decode(image)?);
+    let runtime = restarted.default_runtime().await?;
+    let turns = runtime.storage().read_recent_turns(20)?;
+    assert_eq!(
+        turns
+            .iter()
+            .filter(|turn| turn.current_work_item_id.as_deref() == Some(work_item))
+            .count(),
+        1
+    );
+    restarted.shutdown().await?;
     server.abort();
     Ok(())
 }

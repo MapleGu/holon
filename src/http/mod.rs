@@ -648,7 +648,10 @@ pub fn router(state: AppState) -> Router {
         .route("/control/agents/{agent_id}/prompt-receipt", get(operator_prompt_receipts::get))
         .route(
             "/control/agents/{agent_id}/work-item-deliveries",
-            get(work_item_delivery::get).post(work_item_delivery::post),
+            get(work_item_delivery::get).post(work_item_delivery::post).layer(from_fn_with_state(
+                Arc::new(state.clone()),
+                control::prompt_body_limit,
+            )),
         )
         .route("/control/agents/{agent_id}/prompt-cancel", post(operator_prompt_cancel::cancel))
         .route("/control/timers/preview", post(managed_timers::preview))
