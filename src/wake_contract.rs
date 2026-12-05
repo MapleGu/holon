@@ -154,7 +154,22 @@ fn wait_trigger_candidates<'a>(
         })
 }
 
+pub(crate) fn is_work_item_delivery(message: &MessageEnvelope) -> bool {
+    message.delivery_surface == Some(MessageDeliverySurface::HttpControlWorkItemDelivery)
+        && matches!(
+            message.admission_context,
+            Some(AdmissionContext::ControlAuthenticated | AdmissionContext::LocalProcess)
+        )
+        && message.authority_class == AuthorityClass::ExternalEvidence
+        && message.kind == MessageKind::ChannelEvent
+        && matches!(message.origin, MessageOrigin::Channel { .. })
+        && message.work_item_id.is_some()
+}
+
 pub(crate) fn authoritative_wait_correlation(message: &MessageEnvelope) -> Option<&str> {
+    if is_work_item_delivery(message) {
+        return message.source_refs.get("wait_id").map(String::as_str);
+    }
     let trusted = matches!(
         (message.delivery_surface, message.admission_context),
         (
@@ -209,6 +224,18 @@ pub(crate) fn matching_wake_source<'a>(
     };
     if exact_reply {
         return Some(matched("task_result", condition.subject_ref.as_deref()));
+    }
+    if is_work_item_delivery(message) {
+        return (condition.kind == WaitConditionKind::External
+            && condition
+                .wake_sources
+                .contains(&WakeSource::WorkItemDelivery))
+        .then(|| {
+            matched(
+                "work_item_delivery",
+                message.source_refs.get("source_id").map(String::as_str),
+            )
+        });
     }
     match (&message.kind, &message.origin) {
         (MessageKind::TaskResult, MessageOrigin::Task { task_id }) => condition

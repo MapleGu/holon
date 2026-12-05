@@ -5664,12 +5664,13 @@ impl RuntimeHost {
     }
 
     /// Host owns the lifecycle lock until the accepted mutation finishes, even on disconnect.
-    pub(crate) async fn mutate_public_work_item_if_incarnation<F, Fut>(
+    pub(crate) async fn mutate_public_work_item_if_incarnation<F, Fut, T>(
         &self, agent_id: &str, expected_incarnation: u64, mutation: F,
-    ) -> std::result::Result<(RuntimeHandle, crate::types::WorkItemRecord), PublicAgentError>
+    ) -> std::result::Result<(RuntimeHandle, T), PublicAgentError>
     where
         F: FnOnce(RuntimeHandle) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<crate::types::WorkItemRecord>> + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
     {
         let host = self.clone();
         let agent_id = agent_id.to_string();

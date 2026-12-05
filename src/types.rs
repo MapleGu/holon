@@ -2334,6 +2334,7 @@ pub enum MessageDeliverySurface {
     HttpCallbackEnqueue,
     HttpCallbackWake,
     HttpControlPrompt,
+    HttpControlWorkItemDelivery,
     RemoteOperatorTransport,
     TimerScheduler,
     RuntimeSystem,
@@ -3355,6 +3356,7 @@ pub enum WakeSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         external_trigger_id: Option<String>,
     },
+    WorkItemDelivery,
     Timer {
         wake_at: DateTime<Utc>,
     },

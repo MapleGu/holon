@@ -12284,7 +12284,9 @@ async fn agent_scope_terminal_result_persists_obligation_without_consuming_unrel
                 WaitForWakeKind::External | WaitForWakeKind::OperatorInput => {
                     Some("unrelated-resource".into())
                 }
-                WaitForWakeKind::TaskResult | WaitForWakeKind::System => unreachable!(),
+                WaitForWakeKind::TaskResult
+                | WaitForWakeKind::System
+                | WaitForWakeKind::ExternalEvidence => unreachable!(),
             };
             let wait = runtime
                 .register_wait_for(

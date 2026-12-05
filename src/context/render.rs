@@ -283,6 +283,7 @@ pub(super) fn delivery_surface_label(surface: MessageDeliverySurface) -> &'stati
         MessageDeliverySurface::HttpCallbackEnqueue => "http_callback_enqueue",
         MessageDeliverySurface::HttpCallbackWake => "http_callback_wake",
         MessageDeliverySurface::HttpControlPrompt => "http_control_prompt",
+        MessageDeliverySurface::HttpControlWorkItemDelivery => "http_control_work_item_delivery",
         MessageDeliverySurface::RemoteOperatorTransport => "remote_operator_transport",
         MessageDeliverySurface::TimerScheduler => "timer_scheduler",
         MessageDeliverySurface::RuntimeSystem => "runtime_system",

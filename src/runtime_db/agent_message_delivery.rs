@@ -967,6 +967,13 @@ pub(crate) fn prepare_delivery_admission_tx(
         .state_version
         .saturating_add(u64::from(replace_existing));
     if let Some((code, diagnostic)) = rejection {
+        // A WorkItem delivery key records acceptance only. A refusal must not
+        // reserve an identity for a new WorkItem that was never created.
+        if candidate.caller.delivery_surface
+            == crate::types::MessageDeliverySurface::HttpControlWorkItemDelivery
+        {
+            return Err(super::work_item_delivery::rejection_error(code, diagnostic).into());
+        }
         record.message_id = None;
         record.outcome = AgentMessageDeliveryOutcome::Rejected;
         record.state = AgentMessageDeliveryState::Rejected;

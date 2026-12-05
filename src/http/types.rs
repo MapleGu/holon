@@ -502,7 +502,23 @@ pub struct CompleteWorkItemRequest {
 #[serde(deny_unknown_fields)]
 pub struct WaitWorkItemRequest {
     pub expected_incarnation: std::num::NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_wait_revision")]
+    pub expected_revision: Option<std::num::NonZeroU64>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WorkItemWaitWake>,
+}
+
+fn deserialize_wait_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<std::num::NonZeroU64>, D::Error> {
+    std::num::NonZeroU64::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkItemWaitWake {
+    ExternalEvidence,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

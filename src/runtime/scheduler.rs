@@ -1188,6 +1188,9 @@ pub(crate) fn resolve_canonical_activation_scenario(
 }
 
 fn authoritative_wait_correlation(message: &MessageEnvelope) -> Option<String> {
+    if crate::wake_contract::is_work_item_delivery(message) {
+        return crate::wake_contract::authoritative_wait_correlation(message).map(str::to_owned);
+    }
     let trusted = matches!(
         (message.delivery_surface, message.admission_context),
         (
@@ -1373,7 +1376,9 @@ pub(super) fn message_matches_wait_condition(
     message: &MessageEnvelope,
     condition: &WaitConditionRecord,
 ) -> bool {
-    if crate::wake_contract::is_agent_message(message) {
+    if crate::wake_contract::is_agent_message(message)
+        || crate::wake_contract::is_work_item_delivery(message)
+    {
         return crate::wake_contract::matching_wake_source(message, condition).is_some();
     }
     if matches!(

@@ -749,12 +749,25 @@ pub async fn wait_work_item(
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let reason = request.reason.trim().to_string();
-    if reason.is_empty() || reason.len() > 4096 { return Err(bad_request("reason must contain 1..4096 UTF-8 bytes")); }
-    let (_, record) = state.host.mutate_public_work_item_if_incarnation(
-        &agent_id, request.expected_incarnation.get(), move |runtime| async move {
-            runtime.wait_work_item_for_event(work_item_id, reason).await
-        },
-    ).await.map_err(agent_access_error)?;
+    if reason.is_empty() || reason.len() > 4096 {
+        return Err(bad_request("reason must contain 1..4096 UTF-8 bytes"));
+    }
+    let (_, record) = state
+        .host
+        .mutate_public_work_item_if_incarnation(
+            &agent_id,
+            request.expected_incarnation.get(),
+            move |runtime| async move {
+                runtime.wait_work_item_for_control(
+                    work_item_id,
+                    reason,
+                    matches!(request.wake, Some(WorkItemWaitWake::ExternalEvidence)),
+                    request.expected_revision.map(std::num::NonZeroU64::get),
+                ).await
+            },
+        )
+        .await
+        .map_err(agent_access_error)?;
     Ok(Json(record))
 }
 

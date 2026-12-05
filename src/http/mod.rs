@@ -124,6 +124,7 @@ mod templates;
 mod types;
 mod unread;
 mod web;
+mod work_item_delivery;
 mod workspace_files;
 pub(crate) use desktop::{DesktopCapabilities, RevealFileRequest};
 pub(crate) use tailscale_serve::TailscaleServeStatus;
@@ -645,6 +646,10 @@ pub fn router(state: AppState) -> Router {
             get(state::worktree_summary),
         )
         .route("/control/agents/{agent_id}/prompt-receipt", get(operator_prompt_receipts::get))
+        .route(
+            "/control/agents/{agent_id}/work-item-deliveries",
+            get(work_item_delivery::get).post(work_item_delivery::post),
+        )
         .route("/control/agents/{agent_id}/prompt-cancel", post(operator_prompt_cancel::cancel))
         .route("/control/timers/preview", post(managed_timers::preview))
         .route("/control/agents/{agent_id}/managed-timers", get(managed_timers::list).post(managed_timers::create))

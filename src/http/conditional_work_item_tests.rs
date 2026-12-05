@@ -36,7 +36,7 @@ async fn issue134_capability_is_authenticated_and_lists_conditional_mutations() 
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(
         body,
-        json!({"conditional_work_item_create": true, "conditional_work_item_event_wait": true, "conditional_work_item_complete": true})
+        json!({"conditional_work_item_create": true, "conditional_work_item_event_wait": true, "conditional_work_item_wait_revision": true, "conditional_work_item_complete": true, "work_item_deliveries": true})
     );
     host.shutdown().await.unwrap();
 }
@@ -150,6 +150,88 @@ fn issue134_unknown_guard_spelling_cannot_silently_become_unguarded_create() {
         )
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn work_item_wait_revision_only_one_request_can_replace_the_same_wait() {
+    let (_home, host) = tests::control_token_test_host();
+    let identity = host
+        .create_named_agent("synthetic-revision-wait", None)
+        .await
+        .unwrap();
+    let (_, item) = host
+        .enqueue_public_work_item_if_incarnation(
+            "synthetic-revision-wait",
+            identity.incarnation,
+            "synthetic revision wait".into(),
+        )
+        .await
+        .unwrap();
+    let app = router(AppState::for_tcp(host.clone()));
+    let path = format!(
+        "/api/control/agents/synthetic-revision-wait/work-items/{}/wait",
+        item.id
+    );
+    let body = |reason: &str, revision: u64| {
+        json!({
+            "reason": reason, "expected_incarnation": identity.incarnation,
+            "expected_revision": revision, "wake": "external_evidence",
+        })
+        .to_string()
+    };
+    let first = body("first candidate", item.revision);
+    let second = body("second candidate", item.revision);
+    let (a, b) = tokio::join!(
+        call(app.clone(), "POST", &path, &first, true),
+        call(app.clone(), "POST", &path, &second, true),
+    );
+    let (winner, loser) = if a.status() == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(winner.status(), StatusCode::OK);
+    assert_eq!(loser.status(), StatusCode::CONFLICT);
+    let accepted: Value =
+        serde_json::from_slice(&to_bytes(winner.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(accepted["revision"], item.revision + 1);
+    assert_eq!(
+        call(app.clone(), "POST", &path, &body("invalid", 0), true)
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        call(
+            app.clone(),
+            "POST",
+            &path,
+            &body("late request", item.revision),
+            true
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let read = Request::builder()
+        .uri(format!(
+            "/api/agents/synthetic-revision-wait/work-items/{}",
+            item.id
+        ))
+        .header("authorization", "Bearer secret")
+        .header(
+            "x-holon-expected-incarnation",
+            identity.incarnation.to_string(),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(read).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let latest: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(latest["revision"], item.revision + 1);
+    assert_eq!(latest["blocked_by_wait_id"], accepted["blocked_by_wait_id"]);
+    host.shutdown().await.unwrap();
 }
 
 #[tokio::test]

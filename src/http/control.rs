@@ -1222,7 +1222,9 @@ pub async fn conditional_work_item_capabilities(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    Ok(Json(json!({"conditional_work_item_create": true, "conditional_work_item_event_wait": true, "conditional_work_item_complete": true})))
+    Ok(Json(
+        json!({"conditional_work_item_create": true, "conditional_work_item_event_wait": true, "conditional_work_item_wait_revision": true, "conditional_work_item_complete": true, "work_item_deliveries": true}),
+    ))
 }
 
 pub async fn restricted_agent_capabilities(

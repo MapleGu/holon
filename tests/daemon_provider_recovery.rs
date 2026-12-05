@@ -86,6 +86,8 @@ enum MockMode {
     PaymentRequired,
     /// Invalid credentials must not loop the recovery chain.
     Unauthorized,
+    /// Model requests remain in flight until the test kills the daemon.
+    Hold,
     /// Every model request receives a successful completion.
     Success,
 }
@@ -103,6 +105,7 @@ struct MockStats {
     rate_limited: AtomicUsize,
     payment_required: AtomicUsize,
     unauthorized: AtomicUsize,
+    held: AtomicUsize,
     success: AtomicUsize,
     last_success_at: Mutex<Option<DateTime<Utc>>>,
     requested_models: Mutex<Vec<String>>,
@@ -114,6 +117,7 @@ impl MockStats {
             rate_limited: AtomicUsize::new(0),
             payment_required: AtomicUsize::new(0),
             unauthorized: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
             success: AtomicUsize::new(0),
             last_success_at: Mutex::new(None),
             requested_models: Mutex::new(Vec::new()),
@@ -426,6 +430,12 @@ fn handle_mock_connection(
                 "Unauthorized",
                 "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Incorrect API key provided\"}}",
             );
+        }
+        MockMode::Hold => {
+            drop(state);
+            stats.held.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.read(&mut [0_u8; 1]);
         }
         MockMode::Initialize | MockMode::Success => {
             stats.success.fetch_add(1, Ordering::SeqCst);
@@ -1974,4 +1984,132 @@ fn task_result_continuation_parked_in_cooldown_survives_restart_and_finishes_onc
         fs::read_to_string(fixture.path("completed-probe-count")).unwrap(),
         "ran\n"
     );
+}
+
+#[test]
+fn work_item_delivery_fallback_does_not_make_work_runnable() {
+    let _lock = server_lock();
+    let primary = MockProvider::start(MockMode::Initialize, "primary-must-not-answer", false);
+    let fallback = MockProvider::start(
+        MockMode::Success,
+        "work-item-delivery-fallback-result",
+        false,
+    );
+    let mut env = primary_env(&primary);
+    env.extend(fallback_env(&fallback));
+    let mut fixture = Fixture::new(env);
+    let (_serve, address) = fixture.spawn_serve();
+    fixture.initialize_agent(&address, &primary);
+    fixture.set_primary_override(&address);
+    primary.set_mode(MockMode::PaymentRequired);
+    let receipt = fixture.post_work_item_delivery(&address, "work-delivery-fallback");
+    let work_item_id = receipt["work_item_id"].as_str().unwrap();
+    let original_message = receipt["message_id"].as_str().unwrap();
+    wait_for_brief_marker(
+        &fixture,
+        &address,
+        "work-item-delivery-fallback-result",
+        DEADLINE,
+    );
+    let events = fixture.events(&address);
+    let recovery = events
+        .iter()
+        .find(|event| {
+            event["type"] == "recovery_turn_started"
+                && event["payload"]["root_message_id"] == original_message
+        })
+        .expect("the original evidence must start an exact fallback turn");
+    fixture.wait_input_completed(recovery["payload"]["message_id"].as_str().unwrap());
+    let payload: String = fixture.database().query_row(
+        "SELECT payload_json FROM execution_protocol_work_items WHERE agent_id = ?1 AND work_item_id = ?2",
+        [AGENT_ID, work_item_id], |row| row.get(0),
+    ).unwrap();
+    let work: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(work["state"]["state"], "paused", "{work:#}");
+    assert_eq!(primary.payment_required_hits(), 1);
+    assert_eq!(fallback.success_hits(), 1);
+}
+
+#[test]
+fn work_item_delivery_recovers_queued_and_claimed_inputs_after_daemon_crash() {
+    let _lock = server_lock();
+    let primary = MockProvider::start(MockMode::Initialize, "work-item-delivery-restarted", false);
+    let mut fixture = Fixture::new(primary_env(&primary));
+    let (serve, address) = fixture.spawn_serve();
+    fixture.initialize_agent(&address, &primary);
+    primary.set_mode(MockMode::Hold);
+    let claimed = fixture.post_work_item_delivery(&address, "work-delivery-claimed");
+    let deadline = Instant::now() + DEADLINE;
+    while primary.stats.held.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "claimed delivery never reached the provider"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let queued = fixture.post_work_item_delivery(&address, "work-delivery-queued");
+    let queued_id = queued["message_id"].as_str().unwrap();
+    let status: String = fixture
+        .database()
+        .query_row(
+            "SELECT status FROM queue_entries WHERE agent_id = ?1 AND message_id = ?2",
+            [AGENT_ID, queued_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "queued");
+    fixture.kill(serve);
+    primary.set_mode(MockMode::Success);
+    let (_serve, address) = fixture.spawn_serve();
+    for (key, original) in [
+        ("work-delivery-claimed", claimed),
+        ("work-delivery-queued", queued),
+    ] {
+        let receipt: Value = fixture
+            .client
+            .get(format!(
+                "http://{address}/api/control/agents/{AGENT_ID}/work-item-deliveries"
+            ))
+            .bearer_auth(TOKEN)
+            .header("x-holon-expected-incarnation", "1")
+            .query(&[("client_request_id", key)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(receipt, original);
+        fixture.wait_input_completed(original["message_id"].as_str().unwrap());
+        assert_eq!(fixture.post_work_item_delivery(&address, key), original);
+    }
+    assert_eq!(
+        primary.success_hits(),
+        2,
+        "expected one successful turn per delivery after recovery"
+    );
+}
+
+impl Fixture {
+    fn post_work_item_delivery(&self, address: &str, key: &str) -> Value {
+        let response = self
+            .client
+            .post(format!(
+                "http://{address}/api/control/agents/{AGENT_ID}/work-item-deliveries"
+            ))
+            .bearer_auth(TOKEN)
+            .json(&json!({
+                "client_request_id": key,
+                "expected_incarnation": 1,
+                "target": {"kind": "create", "objective": "Handle synthetic service evidence"},
+                "source": {"kind": "mail", "source_id": key},
+                "text": "Synthetic WorkItem delivery evidence"
+            }))
+            .send()
+            .unwrap();
+        let status = response.status();
+        let receipt: Value = response.json().unwrap();
+        assert!(status.is_success(), "{status}: {receipt:#}");
+        receipt
+    }
 }

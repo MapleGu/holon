@@ -158,6 +158,7 @@ mod unsettled_claim;
 mod waiting;
 mod managed_timers;
 mod operator_prompt_cancel;
+mod work_item_delivery;
 mod wake_matching;
 mod work_reads;
 pub use work_reads::OwnedWorkItemsRead;
@@ -1589,7 +1590,9 @@ fn execution_protocol_settlement_transition_from_facts(
                                             (None, Some(reason)) => WorkItemOutcome::Pause {
                                                 reason: reason.clone(),
                                             },
-                                            (None, None) => WorkItemOutcome::Continue,
+                                            (None, None) => work_item_delivery::settled_outcome(
+                                                storage, &state, attempt, &message, &terminal_turn,
+                                            )?,
                                         },
                                     )
                                 }
@@ -5053,7 +5056,7 @@ impl RuntimeHandle {
 
     pub async fn enqueue(&self, message: MessageEnvelope) -> Result<MessageEnvelope> {
         // Keep admission state out of nested provider/dispatch futures.
-        let (message, _) = Box::pin(self.enqueue_internal(message, None, None, None)).await?;
+        let (message, _) = Box::pin(self.enqueue_internal(message, None, None, None, None)).await?;
         Ok(message)
     }
 
@@ -5070,6 +5073,7 @@ impl RuntimeHandle {
             None,
             Some((parent_task, child_incarnation)),
             None,
+            None,
         ))
         .await?;
         Ok(message)
@@ -5081,7 +5085,7 @@ impl RuntimeHandle {
         delivery: &AgentMessageDeliveryRecord,
     ) -> Result<AgentMessageDeliveryReceipt> {
         let (_, receipt) =
-            Box::pin(self.enqueue_internal(message, Some(delivery), None, None)).await?;
+            Box::pin(self.enqueue_internal(message, Some(delivery), None, None, None)).await?;
         receipt.context("delivery admission completed without a receipt")
     }
 
@@ -5098,6 +5102,7 @@ impl RuntimeHandle {
             None,
             Some((parent_task, child_incarnation)),
             Some(fault),
+            None,
         )
         .await
         .map(|value| value.0)
@@ -5109,6 +5114,7 @@ impl RuntimeHandle {
         delivery: Option<&AgentMessageDeliveryRecord>,
         supervised_invocation: Option<(&TaskRecord, u64)>,
         mut original_fault: Option<TransitionFaultPoint>,
+        work_objective: Option<&str>,
     ) -> Result<(MessageEnvelope, Option<AgentMessageDeliveryReceipt>)> {
         let _admission = self.execution_admission_lease()?;
         if supervised_invocation.is_some() {
@@ -5136,6 +5142,7 @@ impl RuntimeHandle {
                 delivery,
                 supervised_invocation,
                 original_fault.take(),
+                work_objective,
             ))
             .await
             {
@@ -5212,6 +5219,7 @@ impl RuntimeHandle {
         delivery: Option<&AgentMessageDeliveryRecord>,
         supervised_invocation: Option<(&TaskRecord, u64)>,
         original_fault: Option<TransitionFaultPoint>,
+        work_objective: Option<&str>,
     ) -> Result<TransitionCommit> {
         let existing_queue_entry = self.inner.runtime_db.queue_entries().latest(&message.id)?;
         if supervised_invocation.is_none()
@@ -5390,6 +5398,16 @@ impl RuntimeHandle {
             let mut prepared =
                 crate::runtime_db::transitions::PreparedQueueTransition::new(command);
             prepared.delivery = delivery.cloned();
+            if let Some(objective) = work_objective {
+                let (mut registration, execution) =
+                    self.prepare_initial_work_item_delivery(message, objective, &guard.state)?;
+                prepared
+                    .command
+                    .audit_events
+                    .append(&mut registration.audit_events);
+                prepared.wait_registration = Some(registration);
+                prepared.execution_protocol = execution;
+            }
             prepared.message_wait_scope = message_wait_scope;
             if let Some((parent_task, child_incarnation)) = supervised_invocation {
                 prepared.supervised_invocation = Some(

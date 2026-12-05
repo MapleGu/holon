@@ -3899,7 +3899,32 @@ impl RuntimeTransitionRepository<'_> {
                     record.message_id
                 );
             };
-            Some(trigger_wait_and_enqueue_tx(tx, message, record)?)
+            let result = if crate::wake_contract::is_work_item_delivery(message) {
+                super::work_item_delivery::require_open_work_item_tx(
+                    tx,
+                    message,
+                    wait_registration,
+                )?;
+                let initial_wait =
+                    wait_registration.and_then(|registration| registration.wait_conditions.first());
+                let result = trigger_wait_and_enqueue_with_audit_time_tx(
+                    tx,
+                    message,
+                    record,
+                    None,
+                    initial_wait,
+                )?;
+                let expected_wait = crate::wake_contract::authoritative_wait_correlation(message);
+                anyhow::ensure!(
+                    matches!(&result.outcome, TriggerWaitAndEnqueueOutcome::Triggered { wait_id }
+                        if Some(wait_id.as_str()) == expected_wait),
+                    super::work_item_delivery::wait_conflict()
+                );
+                result
+            } else {
+                trigger_wait_and_enqueue_tx(tx, message, record)?
+            };
+            Some(result)
         } else {
             None
         };
@@ -4023,6 +4048,13 @@ impl RuntimeTransitionRepository<'_> {
                 }
             }
             for condition in &wait_registration.wait_conditions {
+                if command.message_evidence.first().is_some_and(crate::wake_contract::is_work_item_delivery)
+                    && trigger_wait_and_enqueue.as_ref().is_some_and(|result| {
+                    matches!(&result.outcome, TriggerWaitAndEnqueueOutcome::Triggered { wait_id }
+                        if *wait_id == condition.id)
+                }) {
+                    continue;
+                }
                 let writes = upsert_wait_condition_with_writes_tx(tx, condition)?;
                 applied |= !writes.wait_ids.is_empty();
                 wait_condition_writes.extend(writes)?;
@@ -4882,7 +4914,7 @@ pub(super) fn trigger_wait_and_enqueue_tx(
     message: &MessageEnvelope,
     queue_entry: &QueueEntryRecord,
 ) -> Result<TriggerWaitAndEnqueueResult> {
-    trigger_wait_and_enqueue_with_audit_time_tx(tx, message, queue_entry, None)
+    trigger_wait_and_enqueue_with_audit_time_tx(tx, message, queue_entry, None, None)
 }
 
 pub(super) fn trigger_wait_and_enqueue_at_tx(
@@ -4891,7 +4923,13 @@ pub(super) fn trigger_wait_and_enqueue_at_tx(
     queue_entry: &QueueEntryRecord,
     audit_created_at: chrono::DateTime<Utc>,
 ) -> Result<TriggerWaitAndEnqueueResult> {
-    trigger_wait_and_enqueue_with_audit_time_tx(tx, message, queue_entry, Some(audit_created_at))
+    trigger_wait_and_enqueue_with_audit_time_tx(
+        tx,
+        message,
+        queue_entry,
+        Some(audit_created_at),
+        None,
+    )
 }
 
 fn trigger_wait_conditions_tx(
@@ -4927,6 +4965,7 @@ fn trigger_wait_and_enqueue_with_audit_time_tx(
     message: &MessageEnvelope,
     queue_entry: &QueueEntryRecord,
     audit_created_at: Option<chrono::DateTime<Utc>>,
+    initial_wait: Option<&WaitConditionRecord>,
 ) -> Result<TriggerWaitAndEnqueueResult> {
     if message.id != queue_entry.message_id
         || message.agent_id != queue_entry.agent_id
@@ -4943,7 +4982,10 @@ fn trigger_wait_and_enqueue_with_audit_time_tx(
         |row| row.get::<_, bool>(0),
     )?;
 
-    let conditions = trigger_wait_conditions_tx(tx, &message.agent_id, None)?;
+    let mut conditions = trigger_wait_conditions_tx(tx, &message.agent_id, None)?;
+    if let Some(wait) = initial_wait {
+        conditions.push(wait.clone());
+    }
 
     let selection = crate::wake_contract::select_wait_to_trigger(message, &conditions)?;
     let mut triggered_waits: Vec<(WaitConditionRecord, crate::wake_contract::WakeMatch<'_>)> =
@@ -6456,6 +6498,16 @@ fn validate_delivery_queue_admission(
         }),
         "delivery message identity does not match message evidence"
     );
+    if let Some(work_item_id) = delivery.work_item_id.as_deref() {
+        anyhow::ensure!(
+            command.message_evidence.iter().any(|message| {
+                message.id == message_id
+                    && message.work_item_id.as_deref() == Some(work_item_id)
+                    && crate::wake_contract::is_work_item_delivery(message)
+            }),
+            "WorkItem delivery binding does not match message evidence"
+        );
+    }
     Ok(())
 }
 
