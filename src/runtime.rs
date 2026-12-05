@@ -160,6 +160,7 @@ mod managed_timers;
 mod operator_prompt_cancel;
 mod work_item_delivery;
 mod work_item_delivery_finish;
+mod work_item_delivery_model;
 mod restricted_work_item_delivery_finish;
 mod wake_matching;
 mod work_reads;

@@ -43,6 +43,17 @@ pub(super) fn require_open_work_item_tx(
     message: &MessageEnvelope,
     registration: Option<&WaitTransitionCommand>,
 ) -> Result<()> {
+    if message
+        .source_refs
+        .contains_key(super::work_item_delivery_model::EXPECTED_MODEL)
+    {
+        let identity = active_agent_identity(tx, &message.agent_id)?.context(unavailable())?;
+        super::work_item_delivery_model::validate_admission(
+            tx,
+            message,
+            identity.agent_incarnation,
+        )?;
+    }
     let work_item_id = message
         .work_item_id
         .as_deref()
@@ -90,6 +101,8 @@ pub(crate) struct Receipt {
     pub agent_id: String,
     pub incarnation: u64,
     pub client_request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_model: Option<String>,
     #[serde(flatten)]
     pub outcome: ReceiptStatus,
 }
@@ -141,7 +154,12 @@ fn lookup_in(
     );
     let (scope, key_digest, id) =
         AgentMessageDeliveryService::work_item_delivery_locator(principal, agent_id, request_id)?;
-    let outcome = match delivery_by_id(connection, &id)? {
+    let record = delivery_by_id(connection, &id)?;
+    let stored_expected_model = record
+        .as_ref()
+        .and_then(|record| record.expected_model.as_ref())
+        .map(|model| model.as_string());
+    let outcome = match record {
         None => ReceiptStatus::NotFound,
         Some(record)
             if record.delivery_id == id
@@ -165,7 +183,11 @@ fn lookup_in(
         }
         Some(_) => ReceiptStatus::Unknown,
     };
+    let expected_model = matches!(&outcome, ReceiptStatus::Accepted { .. })
+        .then_some(stored_expected_model)
+        .flatten();
     Ok(Receipt {
+        expected_model,
         agent_id: agent_id.into(),
         incarnation,
         client_request_id: request_id.into(),

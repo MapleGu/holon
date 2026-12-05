@@ -48,6 +48,7 @@ pub mod operator_prompt_receipts;
 pub(crate) mod operator_prompt_cancel;
 pub(crate) mod work_item_delivery;
 pub(crate) mod work_item_delivery_finish;
+pub(crate) mod work_item_delivery_model;
 pub(crate) mod restricted_work_item_delivery_finish;
 pub(crate) mod restricted_work_item_delivery_readback;
 pub mod persistence;
