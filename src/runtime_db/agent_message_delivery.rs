@@ -1473,21 +1473,38 @@ pub(crate) fn bind_delivery_execution_for_message_tx(
             "delivery execution attempt conflicts with its canonical activation"
         );
     }
+    let source=tx.query_row("SELECT payload_json FROM messages WHERE agent_id=?1 AND message_id=?2 AND json_extract(payload_json,'$.source_refs.execution_mode')='restricted_structured_output_only'",
+        params![record.target_agent_id,message_id],|r|r.get::<_,String>(0)).optional()?
+        .map(|payload|serde_json::from_str::<crate::types::MessageEnvelope>(&payload)).transpose()?;
     if let (Some(existing), Some(turn_id)) = (record.turn_id.as_deref(), attempt.turn_id.as_deref())
     {
         anyhow::ensure!(
-            existing == turn_id || attempt.recovery_of_attempt_id.is_some(),
+            existing == turn_id || attempt.recovery_of_attempt_id.is_some()
+                || (source.as_ref().is_some_and(super::work_item_delivery::is_restricted)
+                    && record.activation_id.as_deref()==Some(attempt.attempt_id.as_str())),
             "delivery execution turn conflicts with its canonical activation"
         );
     }
 
+    let actual_restricted_turn=if record.activation_id.as_deref()==Some(attempt.attempt_id.as_str())
+        && source.as_ref().is_some_and(super::work_item_delivery::is_restricted) {
+        record.turn_id.as_ref().and_then(|turn_id|source.as_ref().map(|source|(turn_id,source)))
+            .map(|(turn_id,source)|->Result<Option<String>> {
+                let turn=tx.query_row("SELECT payload_json FROM turn_records WHERE agent_id=?1 AND turn_id=?2",
+                    params![record.target_agent_id,turn_id],|r|r.get::<_,String>(0)).optional()?
+                    .map(|payload|serde_json::from_str::<crate::types::TurnRecord>(&payload)).transpose()?;
+                Ok(turn.filter(|turn|turn.trigger.as_ref().and_then(|trigger|trigger.message_id.as_deref())==Some(message_id)
+                    && turn.current_work_item_id==source.work_item_id).map(|turn|turn.turn_id))
+            }).transpose()?.flatten()
+    } else {None};
+    let bound_turn=if source.as_ref().is_some_and(super::work_item_delivery::is_restricted) {actual_restricted_turn} else {attempt.turn_id.clone()};
     let changed = record.activation_id.as_deref() != Some(attempt.attempt_id.as_str())
-        || record.turn_id != attempt.turn_id;
+        || record.turn_id != bound_turn;
     if !changed {
         return Ok(false);
     }
     record.activation_id = Some(attempt.attempt_id.clone());
-    record.turn_id.clone_from(&attempt.turn_id);
+    record.turn_id=bound_turn;
     record.updated_at = Utc::now();
     replace_delivery_tx(tx, &record)?;
     Ok(true)
@@ -4173,4 +4190,25 @@ mod tests {
         );
         Ok(())
     }
+}
+
+/// Only restricted control delivery binds the actual dispatch Turn, including safe reentry.
+pub(crate) fn bind_restricted_delivery_started_turn_tx(
+    tx:&Transaction<'_>, state:&crate::types::AgentState, turn:&crate::types::TurnRecord, incarnation:u64,
+)->Result<()> {
+    let Some(binding)=state.current_execution_binding.as_ref() else {return Ok(())};
+    let message=tx.query_row("SELECT payload_json FROM messages WHERE agent_id=?1 AND message_id=?2 AND json_extract(payload_json,'$.source_refs.execution_mode')='restricted_structured_output_only'",
+        params![state.id,binding.source_message_id],|r|r.get::<_,String>(0)).optional()?
+        .map(|payload|serde_json::from_str::<crate::types::MessageEnvelope>(&payload)).transpose()?;
+    let Some(message)=message.filter(super::work_item_delivery::is_restricted) else {return Ok(())};
+    let scope=super::work_item_delivery::restricted_scope(&message,incarnation).context("restricted StartedTurn scope missing")?;
+    scope.exact_message(tx)?;
+    let (_,_,id)=crate::runtime::AgentMessageDeliveryService::work_item_delivery_locator(&scope.principal,&scope.agent,&scope.request_id)?;
+    let mut record=delivery_by_id(tx,&id)?.context("restricted StartedTurn ledger missing")?;
+    anyhow::ensure!(record.activation_id==binding.activation_id && record.activation_id.is_some()
+        && binding.turn_id==turn.turn_id && binding.source_message_id==message.id
+        && turn.input_message_ids.as_slice()==[message.id.as_str()] && turn.run_id==state.current_run_id
+        && turn.current_work_item_id==message.work_item_id,"restricted StartedTurn binding changed");
+    record.turn_id=Some(turn.turn_id.clone());record.updated_at=turn.created_at;
+    replace_delivery_tx(tx,&record)
 }

@@ -198,7 +198,7 @@ impl ToolRegistry {
         let (result, input_coercion) = if let Some(policy) = restricted {
             let mut result = policy.call(runtime, call).await?;
             if matches!(result.loop_directive, Some(super::spec::ToolLoopDirective::CompleteStructuredOutput))
-                && !runtime.is_standalone_structured_turn(
+                && !runtime.is_structured_output_turn(
                     context.message_id.as_deref(), context.turn_id.as_deref(),
                 ).await?
             {

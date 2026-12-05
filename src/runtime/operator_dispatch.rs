@@ -251,11 +251,12 @@ impl RuntimeHandle {
         #[cfg(all(test, holon_lib_test_shard = "d"))]
         self.check_operator_dispatch_reader_failure(false)?;
         let mut model_selection = TurnModelSelection::from_message(message)?;
-        model_selection.caller_retries_provider_failure = message.kind == MessageKind::OperatorPrompt
+        model_selection.caller_retries_provider_failure = (crate::runtime_db::work_item_delivery::is_restricted(message)
+            || message.kind == MessageKind::OperatorPrompt
             && message.delivery_surface == Some(MessageDeliverySurface::HttpControlPrompt)
             && message.work_item_id.is_none()
             && operator_binding_id.is_none()
-            && operator_reply_route_id.is_none()
+            && operator_reply_route_id.is_none())
             && self
                 .restricted_tool_allowlist()
                 .await?
@@ -412,7 +413,7 @@ impl RuntimeHandle {
             }) => {
                 let abort = error.downcast_ref::<CurrentRunAborted>().expect("checked abort");
                 anyhow::ensure!(run_id.as_deref() == Some(abort.run_id.as_str())
-                    && self.is_standalone_structured_turn(Some(&message.id), Some(&dispatch_turn_id)).await?,
+                    && self.is_structured_output_turn(Some(&message.id), Some(&dispatch_turn_id)).await?,
                     "structured output completion no longer owns the turn");
                 self.completed_structured_tool_outcome(
                     context_build_started.elapsed().as_millis() as u64,
@@ -474,6 +475,15 @@ impl RuntimeHandle {
                 outcome.terminal.no_brief_reason == Some(TurnNoBriefReason::StructuredOutputOnly),
                 "caller-owned provider failure has no structured terminal reason"
             );
+        } else if outcome.terminal_kind == TurnTerminalKind::Completed
+            && crate::runtime_db::work_item_delivery::is_restricted(message)
+        {
+            if outcome.terminal.no_brief_reason != Some(TurnNoBriefReason::StructuredOutputOnly) {
+                outcome.terminal = self.build_turn_aborted_record(
+                    super::restricted_work_item_delivery::NO_SUBMISSION, None,
+                    context_build_started.elapsed().as_millis() as u64).await;
+                outcome.terminal_kind = TurnTerminalKind::Aborted;
+            }
         } else if outcome.terminal_kind == TurnTerminalKind::Completed
             && message.kind == MessageKind::OperatorPrompt
             && message.delivery_surface == Some(MessageDeliverySurface::HttpControlPrompt)

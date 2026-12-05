@@ -21,6 +21,14 @@ pub(super) struct DeliveryRequest {
     attachments: Vec<ControlPromptAttachment>,
     target: Target,
     source: Source,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_mode: Option<ExecutionMode>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ExecutionMode {
+    RestrictedStructuredOutputOnly,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -152,6 +160,26 @@ pub(super) async fn post(
         .message
         .source_refs
         .insert("source_id".into(), request.source.source_id);
+    if request.execution_mode.is_some() {
+        if objective.is_some() {
+            prepared.message.source_refs.insert(
+                "restricted_delivery_created_work_item".into(),
+                "true".into(),
+            );
+        }
+        prepared.message.source_refs.insert(
+            "execution_mode".into(),
+            "restricted_structured_output_only".into(),
+        );
+        prepared.message.source_refs.insert(
+            "restricted_delivery_request_id".into(),
+            request.client_request_id.clone(),
+        );
+        prepared
+            .message
+            .source_refs
+            .insert("restricted_delivery_principal".into(), actor.principal_id());
+    }
     prepared.record.routing_context = None;
     prepared.record.expected_incarnation = Some(incarnation);
     prepared.record.work_item_id = Some(work_item_id);
@@ -159,6 +187,12 @@ pub(super) async fn post(
     let (_, receipt) = state
         .host
         .mutate_public_work_item_if_incarnation(&agent_id, incarnation, move |runtime| async move {
+            if request.execution_mode.is_some() {
+                anyhow::ensure!(runtime.restricted_tool_allowlist().await?
+                    .is_some_and(|policy| policy.structured_output_only()),
+                    RuntimeError::new(crate::runtime_error::RuntimeErrorDomain::Conflict,
+                        "restricted_work_item_delivery_required", "restricted structured output policy required"));
+            }
             let delivery_id = &prepared.record.delivery_id;
             // The host keeps the per-agent lifecycle lock through this owned mutation.
             // Scope filenames to this delivery and lifecycle, separately from operator prompts.
@@ -279,16 +313,127 @@ pub(super) async fn get(
                 .context("runtime DB missing")?
                 .with_read(|connection| {
                     let tx = connection.transaction()?;
-                    work_item_delivery::lookup(
+                    let receipt = work_item_delivery::lookup(
                         &tx,
                         &agent_id,
                         incarnation,
                         &principal,
                         &query.client_request_id,
-                    )
+                    )?;
+                    let mut body = serde_json::to_value(&receipt)?;
+                    if let Some(execution) =
+                        crate::runtime_db::restricted_work_item_delivery_readback::read(
+                            &tx, &receipt, &principal,
+                        )?
+                    {
+                        body["restricted_execution"] = serde_json::to_value(execution)?;
+                    }
+                    Ok(body)
                 })
         })
         .await
         .map_err(conversation::conversation_error)?;
+    Ok(Json(receipt))
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CancelRequest {
+    pub(crate) client_request_id: String,
+    pub(crate) expected_incarnation: NonZeroU64,
+    pub(crate) work_item_id: String,
+    pub(crate) message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) run_id: Option<String>,
+    #[serde(default)]
+    pub(crate) complete_structured_output: bool,
+}
+
+pub(super) async fn cancel(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<CancelRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let principal = control_actor(&headers, &state)
+        .map_err(authentication_error_response)?
+        .principal_id();
+    if !valid_id(&request.client_request_id)
+        || !valid_id(&request.work_item_id)
+        || !valid_id(&request.message_id)
+        || request.run_id.as_deref().is_some_and(|id| !valid_id(id))
+    {
+        return Err(bad_request(
+            "invalid restricted delivery cancellation binding",
+        ));
+    }
+    if request.complete_structured_output && request.run_id.is_none() {
+        return Err(bad_request("structured completion requires run_id"));
+    }
+    let incarnation = request.expected_incarnation.get();
+    let (_, receipt) = state
+        .host
+        .mutate_public_work_item_if_incarnation(&agent_id, incarnation, move |runtime| async move {
+            runtime
+                .cancel_restricted_work_item_delivery(principal, request)
+                .await
+        })
+        .await
+        .map_err(|error| match error {
+            PublicAgentError::Runtime(error) => delivery_error(error),
+            error => agent_access_error(error),
+        })?;
+    Ok(Json(receipt))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RestrictedFinishRequest {
+    client_request_id: String,
+    expected_incarnation: NonZeroU64,
+    work_item_id: String,
+    message_id: String,
+    expected_revision: NonZeroU64,
+    outcome: String,
+}
+pub(super) async fn finish_restricted(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<RestrictedFinishRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let principal = control_actor(&headers, &state)
+        .map_err(authentication_error_response)?
+        .principal_id();
+    if !valid_id(&request.client_request_id)
+        || !valid_id(&request.work_item_id)
+        || !valid_id(&request.message_id)
+        || request.expected_revision.get() == u64::MAX
+        || !matches!(request.outcome.as_str(), "completed" | "discarded")
+    {
+        return Err(bad_request("invalid restricted delivery finish proof"));
+    }
+    let proof = crate::runtime_db::restricted_work_item_delivery_finish::FinishProof {
+        agent_id: agent_id.clone(),
+        principal,
+        work_item_id: request.work_item_id,
+        client_request_id: request.client_request_id,
+        expected_incarnation: request.expected_incarnation.get(),
+        expected_revision: request.expected_revision.get(),
+        message_id: request.message_id,
+        turn_id: String::new(),
+        outcome: request.outcome,
+    };
+    let (_, receipt) = state
+        .host
+        .mutate_public_work_item_if_incarnation(
+            &agent_id,
+            request.expected_incarnation.get(),
+            move |runtime| async move { runtime.finish_restricted_work_item_delivery(proof).await },
+        )
+        .await
+        .map_err(agent_access_error)?;
     Ok(Json(receipt))
 }

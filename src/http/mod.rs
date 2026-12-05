@@ -124,7 +124,7 @@ mod templates;
 mod types;
 mod unread;
 mod web;
-mod work_item_delivery;
+pub(crate) mod work_item_delivery;
 mod work_item_delivery_finish;
 mod workspace_files;
 pub(crate) use desktop::{DesktopCapabilities, RevealFileRequest};
@@ -651,6 +651,14 @@ pub fn router(state: AppState) -> Router {
             post(work_item_delivery_finish::post),
         )
         .route("/control/agents/{agent_id}/prompt-receipt", get(operator_prompt_receipts::get))
+        .route(
+            "/control/agents/{agent_id}/work-item-deliveries/finish-restricted",
+            post(work_item_delivery::finish_restricted),
+        )
+        .route(
+            "/control/agents/{agent_id}/work-item-deliveries/cancel",
+            post(work_item_delivery::cancel),
+        )
         .route(
             "/control/agents/{agent_id}/work-item-deliveries",
             get(work_item_delivery::get).post(work_item_delivery::post).layer(from_fn_with_state(

@@ -97,6 +97,36 @@ pub(crate) fn validate_execution_commands_tx(
             }
             continue;
         }
+        let mutation_work: Vec<&str> = match command {
+            ExecutionProtocolCommand::RegisterWorkItem(x) => vec![&x.work_item_id],
+            ExecutionProtocolCommand::SetWorkItemReadiness(x) => vec![&x.work_item_id],
+            ExecutionProtocolCommand::AdvanceWorkItemSourceRevision(x) => vec![&x.work_item_id],
+            ExecutionProtocolCommand::ReconcileWorkItemSourceRevision(x) => vec![&x.work_item_id],
+            ExecutionProtocolCommand::SetWorkItemWaiting(x) => vec![&x.work_item_id],
+            ExecutionProtocolCommand::CompleteWorkItem(x) => vec![&x.work_item_id],
+            ExecutionProtocolCommand::RecheckContextBudgetStop(x) => vec![&x.work_item_id],
+            ExecutionProtocolCommand::SuspendWorkItemContinuation(x) => vec![&x.work_item_id, &x.active_work_item_id],
+            ExecutionProtocolCommand::ResumeWorkItemContinuation(x) => vec![&x.work_item_id, &x.active_work_item_id],
+            ExecutionProtocolCommand::ReconcileWorkItemContinuationYield(x) => vec![&x.work_item_id, &x.active_work_item_id, &x.stale_active_work_item_id],
+            ExecutionProtocolCommand::Admit(x) => match &x.attempt.binding {
+                execution_protocol::ExecutionBinding::WorkItem { work_item_id } => vec![work_item_id],
+                _ => vec![],
+            },
+            ExecutionProtocolCommand::RecoverInterruptedTaskResultClaim(x) => vec![&x.work_item_id],
+            ExecutionProtocolCommand::RecoverUnadvancedTaskResultClaim(x) => vec![&x.work_item_id],
+            // Native exact terminalization retains its separate origin/outcome proofs.
+            ExecutionProtocolCommand::Settle(_) | ExecutionProtocolCommand::Interrupt(_)
+                | ExecutionProtocolCommand::FinalizeInterrupted(_) => vec![],
+        };
+        for work_id in mutation_work {
+            if crate::runtime_db::work_item_delivery::restricted_work_item_mutation_blocked(tx, &state, work_id)? {
+                return Err(crate::runtime_error::RuntimeError::new(
+                    crate::runtime_error::RuntimeErrorDomain::Conflict,
+                    "restricted_work_item_output_unknown",
+                    "original restricted delivery still owns this WorkItem",
+                ).into());
+            }
+        }
         if let ExecutionProtocolCommand::Admit(command) = command {
             validate_admission_authority_tx(tx, agent_id, &command.attempt.admitted_fences)?;
             validate_wait_ingress_tx(tx, agent_id, &command.attempt)?;

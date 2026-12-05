@@ -101,6 +101,8 @@ pub(crate) struct ControlSnapshot {
     pub workspace_occupancy: Option<WorkspaceOccupancyRecord>,
     pub execution_protocol: Option<ExecutionProtocolState>,
     pub attempt_turns: Vec<TurnRecord>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub restricted_unknown_attempt_ids: BTreeSet<String>,
     /// Same-view proof of an exact claimed input before its Turn starts.
     pub unstarted_attempt_ids: BTreeSet<String>,
     /// Exact reducer-only Control input, qualified from this same read view.
@@ -472,24 +474,25 @@ pub(crate) fn prepare_control_with_state_audit(
                 attempt.state == ExecutionAttemptState::Open
                     && Some(attempt.attempt_id.as_str()) != protected_control_attempt.as_deref()
             }) {
-                let interrupt = InterruptExecution {
-                    attempt_id: attempt.attempt_id.clone(),
-                    outcome_id: format!("control:{scope_id}:interrupt:{}", attempt.attempt_id),
-                    reason: "agent_stopped".into(),
-                    interrupted_at: prepared_at.to_rfc3339(),
-                };
-                reduced = execution_protocol::interrupt_execution(&reduced, &interrupt)
-                    .map_err(|error| anyhow!("Control interruption rejected: {error}"))?
-                    .state;
-                execution_commands.push(ExecutionProtocolCommand::Interrupt(interrupt));
-                let turn_id = attempt.turn_id.as_deref().or_else(|| {
-                    snapshot
-                        .state
-                        .current_execution_binding
-                        .as_ref()
-                        .filter(|binding| binding_matches_attempt(binding, attempt))
-                        .map(|binding| binding.turn_id.as_str())
-                });
+                if snapshot.restricted_unknown_attempt_ids.contains(&attempt.attempt_id) {
+                    use crate::domain::execution_protocol::{SettleExecution,ExecutionOutcomeRecord,ExecutionOutcome,WorkItemOutcome};
+                    let settle=SettleExecution {outcome:ExecutionOutcomeRecord {
+                        outcome_id:format!("outcome:restricted_output_unknown:{}",attempt.attempt_id),attempt_id:attempt.attempt_id.clone(),
+                        outcome:ExecutionOutcome::WorkItem(WorkItemOutcome::Pause {reason:"restricted_output_acceptance_unknown".into()}),
+                        created_at:prepared_at.to_rfc3339()}};
+                    reduced=execution_protocol::settle_execution(&reduced,&settle).map_err(|error|anyhow!("Restricted Stop pause rejected: {error}"))?.state;
+                    execution_commands.push(ExecutionProtocolCommand::Settle(settle));
+                } else {
+                    let interrupt=InterruptExecution {attempt_id:attempt.attempt_id.clone(),
+                        outcome_id:format!("control:{scope_id}:interrupt:{}",attempt.attempt_id),reason:"agent_stopped".into(),interrupted_at:prepared_at.to_rfc3339()};
+                    reduced=execution_protocol::interrupt_execution(&reduced,&interrupt).map_err(|error|anyhow!("Control interruption rejected: {error}"))?.state;
+                    execution_commands.push(ExecutionProtocolCommand::Interrupt(interrupt));
+                }
+                let bound_actual=snapshot.state.current_execution_binding.as_ref()
+                    .filter(|binding|binding_matches_attempt(binding,attempt)).map(|binding|binding.turn_id.as_str());
+                let turn_id=if snapshot.restricted_unknown_attempt_ids.contains(&attempt.attempt_id) {
+                    bound_actual.or(attempt.turn_id.as_deref())
+                } else {attempt.turn_id.as_deref().or(bound_actual)};
                 if let Some(turn_id) = turn_id {
                     if let Some(turn) = snapshot
                         .attempt_turns
@@ -1807,6 +1810,18 @@ fn load_snapshot_in_with_original_scope(
         execution_protocol.as_ref(),
         &attempt_turns,
     )?;
+    let mut restricted_unknown_attempt_ids=BTreeSet::new();
+    if let Some(protocol)=execution_protocol.as_ref() {
+        for attempt in protocol.attempts.values().filter(|attempt|attempt.state==ExecutionAttemptState::Open) {
+            let actual_turn=state.current_execution_binding.as_ref().filter(|binding|binding_matches_attempt(binding,attempt))
+                .map(|binding|binding.turn_id.as_str()).or(attempt.turn_id.as_deref());
+            if let Some(turn)=actual_turn.and_then(|id|attempt_turns.iter().find(|turn|turn.turn_id==id)) {
+                if super::work_item_delivery::active_unknown_attempt_matches(connection,&key.agent_id,key.identity_incarnation,attempt,turn)? {
+                    restricted_unknown_attempt_ids.insert(attempt.attempt_id.clone());
+                }
+            }
+        }
+    }
     let reducer_control_source_message_id = reducer_source.as_ref()
         .filter(|message| message.kind == MessageKind::Control
             && matches!(&message.body, MessageBody::Text { text } if text == "start" || text == "stop"))
@@ -1825,6 +1840,7 @@ fn load_snapshot_in_with_original_scope(
         workspace_occupancy,
         execution_protocol,
         attempt_turns,
+        restricted_unknown_attempt_ids,
         unstarted_attempt_ids,
         reducer_control_source_message_id,
         reducer_source_message_id,

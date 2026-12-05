@@ -857,6 +857,14 @@ impl ExistingAdmissionInputProof {
             Command::Interrupt(x) => (&x.attempt_id, &x.outcome_id),
             Command::RecoverInterruptedTaskResultClaim(x) => (&x.attempt_id, &x.outcome_id),
             Command::RecoverUnadvancedTaskResultClaim(x) => (&x.attempt_id, &x.outcome_id),
+            Command::Settle(x) => {
+                ensure!(self.allowed.contains(&Key::new(Family::Attempt, &x.outcome.attempt_id)),
+                    "restricted unknown cleanup predecessor was not originally qualified");
+                self.validate_scope_tx(tx, &self.scope)?;
+                ensure!(super::transitions::exact_restricted_unknown_startup_settle_tx(tx, &self.scope, command)?,
+                    "cleanup cannot grant a noncanonical restricted unknown settlement");
+                (&x.outcome.attempt_id, &x.outcome.outcome_id)
+            }
             _ => anyhow::bail!("cleanup cannot grant an ordinary execution command"),
         };
         self.validate_scope_tx(tx, &self.scope)?;
