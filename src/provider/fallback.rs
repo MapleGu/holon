@@ -1931,6 +1931,19 @@ impl AgentProvider for FallbackProvider {
         ))
     }
 
+    fn select_exact_model_lineage(
+        &self,
+        model_ref: &ModelRouteRef,
+    ) -> Option<std::sync::Arc<dyn AgentProvider>> {
+        let candidate = self.candidates.iter().find(|candidate| {
+            ModelRouteRef::parse_compatible(&candidate.model_ref)
+                .is_ok_and(|route| route == *model_ref)
+        })?;
+        Some(std::sync::Arc::new(Self {
+            candidates: vec![candidate.clone()],
+        }))
+    }
+
     fn select_model_lineage(
         &self,
         model_ref: &ModelRouteRef,

@@ -1183,10 +1183,10 @@ impl RuntimeHandle {
                         })?;
                     *self.inner.provider.write().await = provider;
                 }
-                None if self.inner.turn_fallback_model.read().await.is_some() => {
+                None => {
+                    // Exact delivery selection also replaces the static turn provider.
                     *self.inner.provider.write().await = self.inner.base_provider.clone();
                 }
-                None => {}
             }
             *self.inner.turn_fallback_model.write().await = fallback_model.cloned();
             return Ok(());

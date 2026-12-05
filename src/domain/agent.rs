@@ -321,6 +321,9 @@ pub struct AgentMessageDeliveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_incarnation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub expected_model: Option<crate::config::ModelRouteRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_item_id: Option<String>,

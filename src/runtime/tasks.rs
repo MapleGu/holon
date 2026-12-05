@@ -5053,6 +5053,23 @@ impl RuntimeHandle {
         read: &WorkCommandRead,
     ) -> Result<WorkItemCompletionSettlement> {
         let state = read.state.as_ref();
+        if matches!(authority, WorkItemCompletionAuthority::AgentExecution { .. }) {
+            let expected = self.runtime_db().read_for_preparation(|tx| {
+                crate::runtime_db::work_item_delivery_model::for_work_item(
+                    tx,
+                    &state.id,
+                    self.instance_incarnation(),
+                    &existing.id,
+                )
+            })?;
+            if let Some(expected) = expected {
+                // A detached target cannot borrow output from an unpinned execution.
+                anyhow::ensure!(
+                    self.frozen_work_item_model(state)?.as_ref() == Some(&expected),
+                    crate::runtime_db::work_item_delivery_model::mismatch()
+                );
+            }
+        }
         let protocol_state = read.protocol.as_ref();
         if protocol_state.as_ref().is_some_and(|protocol| {
             protocol.work_items.get(&existing.id).is_some_and(|record| {

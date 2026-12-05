@@ -585,24 +585,70 @@ impl RuntimeHandle {
         })
     }
 
-    async fn maybe_finish_caller_owned_provider_failure(
+    async fn maybe_finish_frozen_provider_failure(
+        &self,
+        agent_id: &str,
+        round: usize,
+        error: &anyhow::Error,
+        duration_ms: u64,
+        persist_terminal: bool,
+    ) -> Result<Option<AgentLoopOutcome>> {
+        let frozen = {
+            let guard = self.inner.agent.lock().await;
+            self.frozen_work_item_model(&guard.state)?.is_some()
+        };
+        if !frozen {
+            return Ok(None);
+        }
+        if let Some(timeline) = provider_attempt_timeline(error) {
+            self.append_provider_attempt_failure_events(agent_id, round, timeline).await?;
+        }
+        self.maybe_finish_caller_owned_provider_failure(true, error, duration_ms, persist_terminal)
+            .await
+    }
+
+    pub(crate) async fn maybe_finish_caller_owned_provider_failure(
         &self,
         caller_retries: bool,
         error: &anyhow::Error,
         duration_ms: u64,
         persist_terminal: bool,
     ) -> Result<Option<AgentLoopOutcome>> {
-        if !caller_retries {return Ok(None);}
+        let frozen = {
+            let guard = self.inner.agent.lock().await;
+            self.frozen_work_item_model(&guard.state)?.is_some()
+        };
+        if !caller_retries && !frozen {
+            return Ok(None);
+        }
         {
-            let guard=self.inner.agent.lock().await;
-            let state=&guard.state;
-            let restricted=if let Some(binding)=state.current_execution_binding.as_ref() {
-                self.has_restricted_delivery_binding(state,&binding.source_message_id,&binding.turn_id)?
-            } else {false};
-            let standalone=state.current_work_item_id.is_none() && state.current_turn_work_item_id.is_none()
-                && state.current_execution_binding.as_ref().is_some_and(|binding|binding.work_item_id.is_none()
-                    && matches!(binding.owner,Some(crate::types::TurnOwner::Conversation {..})));
-            if !restricted && (!standalone || provider_attempt_timeline(error).is_none()) {return Ok(None);}
+            let guard = self.inner.agent.lock().await;
+            let state = &guard.state;
+            let restricted = if let Some(binding) = state.current_execution_binding.as_ref() {
+                self.has_restricted_delivery_binding(
+                    state,
+                    &binding.source_message_id,
+                    &binding.turn_id,
+                )?
+            } else {
+                false
+            };
+            let standalone = state.current_work_item_id.is_none()
+                && state.current_turn_work_item_id.is_none()
+                && state
+                    .current_execution_binding
+                    .as_ref()
+                    .is_some_and(|binding| {
+                        binding.work_item_id.is_none()
+                            && matches!(
+                                binding.owner,
+                                Some(crate::types::TurnOwner::Conversation { .. })
+                            )
+                    });
+            if !frozen && !restricted && (!standalone || provider_attempt_timeline(error).is_none())
+            {
+                return Ok(None);
+            }
         }
         let terminal = self
             .persist_turn_terminal_record(
@@ -1096,6 +1142,14 @@ impl RuntimeHandle {
         provider: std::sync::Arc<dyn AgentProvider>,
         mut request: ProviderTurnRequest,
     ) -> Result<(ProviderTurnResponse, Option<ProviderAttemptTimeline>)> {
+        let frozen = self.frozen_provider_model().await?;
+        let provider = if let Some(model) = frozen.as_ref() {
+            provider
+                .select_exact_model_lineage(model)
+                .ok_or_else(crate::runtime_db::work_item_delivery_model::mismatch)?
+        } else {
+            provider
+        };
         if let Some(policy) = self.restricted_tool_allowlist().await? {
             request.tools.retain(|tool| policy.check(&tool.name).is_ok());
             request.native_web_search = None;
@@ -1103,7 +1157,7 @@ impl RuntimeHandle {
         request.dispatch_guard = self
             .active_provider_admission()?
             .map(|admission| admission as Arc<dyn crate::provider::ProviderDispatchGuard>);
-        if let Some(snapshot) = self.current_run_abort_token().await {
+        let result = if let Some(snapshot) = self.current_run_abort_token().await {
             let result = tokio::select! {
                 result = provider.complete_turn_with_diagnostics(request) => result,
                 _ = snapshot.token.cancelled() => Err(CurrentRunAborted {
@@ -1123,7 +1177,11 @@ impl RuntimeHandle {
             }
         } else {
             provider.complete_turn_with_diagnostics(request).await
+        };
+        if let (Some(expected), Ok((_, timeline))) = (frozen.as_ref(), result.as_ref()) {
+            super::super::work_item_delivery_model::validate_response(expected, timeline.as_ref())?;
         }
+        result
     }
 
     fn complete_turn_with_cooling_recovery<'a>(
@@ -1234,6 +1292,15 @@ impl RuntimeHandle {
                 Err(error) if crate::provider::is_dispatch_guard_rejected(&error) => error,
                 result => break ProviderRoundDispatch::Completed(result),
             };
+            let frozen = {
+                let guard = self.inner.agent.lock().await;
+                self.frozen_work_item_model(&guard.state)
+            };
+            match frozen {
+                Ok(Some(_)) => break ProviderRoundDispatch::Completed(Err(error)),
+                Err(error) => break ProviderRoundDispatch::Completed(Err(error)),
+                Ok(None) => {}
+            }
             let timeline = provider_attempt_timeline(&error).cloned();
             if super::super::provider_admission::is_continuation_input_changed(&error) {
                 retained_attempts = timeline;
@@ -5339,6 +5406,11 @@ impl<'a> TurnExecution<'a> {
                                     .await?;
                                 return Err(err);
                             }
+                            if let Some(outcome) = runtime.maybe_finish_frozen_provider_failure(
+                                agent_id, round, &err, turn_started_at.elapsed().as_millis() as u64, persist_terminal,
+                            ).await? {
+                                return Ok(ProviderRoundResult::Terminal(outcome));
+                            }
                             if crate::provider::is_dispatch_guard_rejected(&err) {
                                 if let Some(timeline) = provider_attempt_timeline(&err) {
                                     runtime.append_provider_attempt_failure_events(agent_id, round, timeline).await?;
@@ -5830,6 +5902,11 @@ impl<'a> TurnExecution<'a> {
                                     )
                                     .await?;
                                 return Err(err);
+                            }
+                            if let Some(outcome) = runtime.maybe_finish_frozen_provider_failure(
+                                agent_id, round, &err, turn_started_at.elapsed().as_millis() as u64, persist_terminal,
+                            ).await? {
+                                return Ok(ProviderRoundResult::Terminal(outcome));
                             }
                             if crate::provider::is_dispatch_guard_rejected(&err) {
                                 if let Some(timeline) = provider_attempt_timeline(&err) {

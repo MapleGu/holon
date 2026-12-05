@@ -6179,6 +6179,7 @@ pub(super) fn validate_work_item_mutation_tx(
     validate_work_item_completion_contract(mutation.record())?;
     match mutation {
         WorkItemMutation::Insert { record } => {
+            super::work_item_delivery_model::validate_completion(tx, record)?;
             if record.revision != 1 {
                 return Err(anyhow!(
                     "work item {} insert requires revision 1",
@@ -6215,6 +6216,12 @@ pub(super) fn validate_work_item_mutation_tx(
             };
             let existing_record: WorkItemRecord = serde_json::from_str(&payload)?;
             validate_work_item_state_transition(&existing_record, record)?;
+            if existing_record.state != WorkItemState::Completed
+                || existing_record.result_brief_id != record.result_brief_id
+                || existing_record.completion_intent != record.completion_intent
+            {
+                super::work_item_delivery_model::validate_completion(tx, record)?;
+            }
             let actual_revision = u64::try_from(actual_revision)?;
             if actual_revision != *expected_revision
                 && !(actual_revision == record.revision
@@ -6574,6 +6581,27 @@ fn validate_delivery_queue_admission(
             message.id == message_id && message.agent_id == delivery.target_agent_id
         }),
         "delivery message identity does not match message evidence"
+    );
+    let message = command
+        .message_evidence
+        .iter()
+        .find(|message| message.id == message_id)
+        .context("delivery message evidence is missing")?;
+    let marker = message
+        .source_refs
+        .get(super::work_item_delivery_model::EXPECTED_MODEL)
+        .map(|value| super::work_item_delivery_model::canonical(value))
+        .transpose()?;
+    anyhow::ensure!(
+        marker == delivery.expected_model,
+        "delivery expected model does not match admission evidence"
+    );
+    anyhow::ensure!(
+        marker.is_none()
+            || (delivery.work_item_id.is_some()
+                && delivery.caller.delivery_surface
+                    == crate::types::MessageDeliverySurface::HttpControlWorkItemDelivery),
+        "expected model requires authenticated WorkItem delivery"
     );
     if let Some(work_item_id) = delivery.work_item_id.as_deref() {
         anyhow::ensure!(

@@ -267,6 +267,26 @@ impl RuntimeHandle {
             .map(|admission| admission.model().clone());
         self.reconfigure_provider_for_turn(model_selection.fallback_model())
             .await?;
+        let frozen = {
+            let state = self.inner.agent.lock().await.state.clone();
+            self.frozen_work_item_model(&state)?
+        };
+        let frozen_preflight_error = if let Some(model) = frozen.as_ref() {
+            let checked = self.frozen_provider_model().await;
+            let provider = self.inner.provider.read().await.clone();
+            let exact = provider.select_exact_model_lineage(model);
+            let error = checked.err().or_else(|| {
+                exact
+                    .is_none()
+                    .then(crate::runtime_db::work_item_delivery_model::mismatch)
+            });
+            if let Some(exact) = exact {
+                *self.inner.provider.write().await = exact;
+            }
+            error
+        } else {
+            None
+        };
         let provider_inputs_recovered = if model_selection.recovery.is_some() {
             self.recover_provider_result_inputs(message).await?
         } else {
@@ -397,8 +417,21 @@ impl RuntimeHandle {
             context_build_started_at,
             message,
         );
-        let outcome = self
-            .run_agent_loop_deferred(
+        let outcome = if let Some(error) = frozen_preflight_error {
+            match self
+                .maybe_finish_caller_owned_provider_failure(
+                    true,
+                    &error,
+                    context_build_started.elapsed().as_millis() as u64,
+                    false,
+                )
+                .await?
+            {
+                Some(outcome) => Ok(outcome),
+                None => Err(error),
+            }
+        } else {
+            self.run_agent_loop_deferred(
                 &message.agent_id,
                 message.authority_class.clone(),
                 built,
@@ -406,7 +439,8 @@ impl RuntimeHandle {
                 loop_control,
                 trace_context.clone(),
             )
-            .await;
+            .await
+        };
         let mut outcome = match outcome {
             Err(error) if error.downcast_ref::<CurrentRunAborted>().is_some_and(|abort| {
                 abort.reason == super::structured_tool_completion::ACCEPTED_OUTPUT_ABORT

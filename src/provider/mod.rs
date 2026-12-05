@@ -658,6 +658,14 @@ pub trait AgentProvider: Send + Sync {
         None
     }
 
+    /// Opt-in exact route selection: implementations must exclude all substitute candidates.
+    fn select_exact_model_lineage(
+        &self,
+        _model_ref: &ModelRouteRef,
+    ) -> Option<std::sync::Arc<dyn AgentProvider>> {
+        None
+    }
+
     fn select_model_lineage(
         &self,
         _model_ref: &ModelRouteRef,

@@ -23,6 +23,18 @@ pub(super) struct DeliveryRequest {
     source: Source,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_mode: Option<ExecutionMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_expected_model"
+    )]
+    expected_model: Option<String>,
+}
+
+fn deserialize_expected_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -87,6 +99,15 @@ pub(super) async fn post(
         return Err(bad_request(
             "invalid WorkItem delivery request or source ID",
         ));
+    }
+    if let Some(model) = request.expected_model.as_deref() {
+        if model.len() > 512
+            || crate::runtime_db::work_item_delivery_model::canonical(model).is_err()
+        {
+            return Err(bad_request(
+                "expected_model requires an exact canonical provider@endpoint/model route",
+            ));
+        }
     }
     if request.text.trim().is_empty() {
         return Err(bad_request("WorkItem delivery requires text"));
@@ -180,6 +201,16 @@ pub(super) async fn post(
             .source_refs
             .insert("restricted_delivery_principal".into(), actor.principal_id());
     }
+    if let Some(model) = request.expected_model.as_ref() {
+        prepared.record.expected_model = Some(
+            crate::runtime_db::work_item_delivery_model::canonical(model)
+                .map_err(error_response)?,
+        );
+        prepared.message.source_refs.insert(
+            crate::runtime_db::work_item_delivery_model::EXPECTED_MODEL.into(),
+            model.clone(),
+        );
+    }
     prepared.record.routing_context = None;
     prepared.record.expected_incarnation = Some(incarnation);
     prepared.record.work_item_id = Some(work_item_id);
@@ -261,6 +292,7 @@ pub(super) async fn post(
         agent_id,
         incarnation,
         client_request_id: request.client_request_id,
+        expected_model: request.expected_model,
         outcome: ReceiptStatus::Accepted {
             message_id,
             work_item_id,
