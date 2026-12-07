@@ -447,7 +447,7 @@ async fn newer_target_delivery_and_turn_refuse_old_success_even_with_current_rev
 }
 
 #[tokio::test]
-async fn failed_turn_and_invalid_or_unauthorized_finish_never_mutate_work() -> Result<()> {
+async fn failed_delivery_requires_explicit_discard_and_original_identity() -> Result<()> {
     use holon::config::ControlAuthMode;
     let fixture = TestConfigBuilder::new()
         .with_control_auth_mode(ControlAuthMode::Required)
@@ -466,19 +466,20 @@ async fn failed_turn_and_invalid_or_unauthorized_finish_never_mutate_work() -> R
             "target":{"kind":"create","objective":"Synthetic technical objective"},"source":{"kind":"scheduled_task","source_id":"synthetic-tick"},"text":"Synthetic evidence"}))
         .send().await?).await?;
     let work = first["work_item_id"].as_str().unwrap();
+    let message = first["message_id"].as_str().unwrap();
     wait_until(|| {
         Ok(runtime
             .storage()
             .read_recent_turns(20)?
             .iter()
-            .any(|t| t.current_work_item_id.as_deref() == Some(work) && t.terminal.is_some()))
+            .any(|t| t.input_message_ids == [message] && t.terminal.is_some()))
     })
     .await?;
     let turn = runtime
         .storage()
         .read_recent_turns(20)?
         .into_iter()
-        .find(|t| t.current_work_item_id.as_deref() == Some(work))
+        .find(|t| t.input_message_ids == [message])
         .unwrap();
     let read = format!("{base}/api/agents/default/work-items/{work}");
     let before = accepted(
@@ -526,6 +527,44 @@ async fn failed_turn_and_invalid_or_unauthorized_finish_never_mutate_work() -> R
     )
     .await?;
     assert_eq!(after, before);
+    assert_eq!(before["state"], "open");
+    let mut discard = request;
+    discard["outcome"] = json!("discarded");
+    let send_discard = || {
+        client
+            .post(&finish)
+            .bearer_auth("synthetic-token")
+            .json(&discard)
+            .send()
+    };
+    let finished = accepted(send_discard().await?).await?;
+    assert_eq!(finished["outcome"], "discarded");
+    assert_eq!(
+        finished["revision"],
+        before["revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(accepted(send_discard().await?).await?, finished);
+    let retired = accepted(
+        client
+            .get(&read)
+            .bearer_auth("synthetic-token")
+            .send()
+            .await?,
+    )
+    .await?;
+    assert_eq!(retired["state"], "completed");
+    let unchanged_turn = runtime
+        .storage()
+        .read_recent_turns(20)?
+        .into_iter()
+        .find(|t| t.turn_id == turn.turn_id)
+        .unwrap();
+    assert_eq!(unchanged_turn.produced_brief_ids, turn.produced_brief_ids);
+    let result_briefs: i64 = host.runtime_db().connection()?.query_row(
+        "SELECT count(*) FROM briefs WHERE agent_id='default' AND work_item_id=?1 AND kind='result'",
+        [work], |row| row.get(0),
+    )?;
+    assert_eq!(result_briefs, 0);
     host.shutdown().await?;
     server.abort();
     Ok(())
@@ -817,6 +856,169 @@ async fn receipt_insert_failure_rolls_back_all_finish_writes() -> Result<()> {
         finished
     );
     host.shutdown().await?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn discarded_cancelled_delivery_does_not_replay_and_allows_reclamation() -> Result<()> {
+    let fixture = TestConfigBuilder::new().build();
+    let provider = Arc::new(GatedProvider {
+        blocked: false.into(),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let host = RuntimeHost::new_with_provider(fixture.config().clone(), provider.clone())?;
+    attach_default_workspace(&host).await?;
+    let (base, server) = spawn_server_for_host(host.clone()).await?;
+    let client = Client::new();
+    let control = format!("{base}/api/control/agents/discard-subject");
+    client
+        .post(format!("{control}/create"))
+        .json(&json!({"default_initial_message":false}))
+        .send()
+        .await?
+        .error_for_status()?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let response = client
+                .get(format!("{base}/api/agents/discard-subject/status"))
+                .send()
+                .await?;
+            if response.status().is_success()
+                && response.json::<Value>().await?["model"]["effective_model"].is_string()
+            {
+                return Ok::<_, reqwest::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await??;
+    let runtime = host.get_operator_agent("discard-subject").await?;
+    provider
+        .blocked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let receipt = accepted(
+        client
+            .post(format!("{control}/work-item-deliveries"))
+            .json(
+                &json!({"client_request_id":"synthetic-cancelled", "expected_incarnation":1,
+            "target":{"kind":"create","objective":"Synthetic technical check"},
+            "source":{"kind":"mail","source_id":"synthetic-message"},"text":"Synthetic evidence"}),
+            )
+            .send()
+            .await?,
+    )
+    .await?;
+    let work = receipt["work_item_id"].as_str().unwrap();
+    let message = receipt["message_id"].as_str().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.entered.acquire(),
+    )
+    .await??
+    .forget();
+    accepted(
+        client
+            .post(format!("{control}/current-run/abort"))
+            .json(&json!({"mode":"stop_after_abort"}))
+            .send()
+            .await?,
+    )
+    .await?;
+    wait_until(|| {
+        Ok(runtime
+            .storage()
+            .latest_queue_entries()?
+            .iter()
+            .any(|entry| {
+                entry.message_id == message
+                    && entry.status == holon::types::QueueEntryStatus::Interrupted
+            }))
+    })
+    .await?;
+    let turns = runtime.storage().read_recent_turns(20)?;
+    let turn = turns
+        .iter()
+        .find(|turn| turn.input_message_ids == [message])
+        .unwrap();
+    assert_eq!(
+        turn.terminal.as_ref().unwrap().reason.as_deref(),
+        Some("operator_aborted")
+    );
+    let read = format!("{base}/api/agents/discard-subject/work-items/{work}");
+    let item = accepted(client.get(&read).send().await?).await?;
+    assert_eq!(item["state"], "open");
+    let revision = item["revision"].as_u64().unwrap();
+    let target = format!("/api/control/agents/discard-subject/work-items/{work}/finish-delivery");
+    let body = json!({"client_request_id":"synthetic-cancelled", "expected_incarnation":1,
+        "expected_revision":revision, "message_id":message, "turn_id":turn.turn_id, "outcome":"discarded"});
+    let before = client
+        .delete(&control)
+        .json(&json!({"expected_incarnation":1,"archive":true}))
+        .send()
+        .await?;
+    assert_eq!(before.status(), StatusCode::CONFLICT);
+    let result = accepted(
+        client
+            .post(format!("{base}{target}"))
+            .json(&body)
+            .send()
+            .await?,
+    )
+    .await?;
+    assert_eq!(result["revision"], revision + 1);
+    let current = accepted(
+        client
+            .get(format!(
+                "{base}/api/agents/discard-subject/work-items/{work}"
+            ))
+            .send()
+            .await?,
+    )
+    .await?;
+    assert_eq!(current["state"], "completed");
+    assert!(runtime
+        .storage()
+        .latest_queue_entries()?
+        .iter()
+        .any(|entry| entry.message_id == message
+            && entry.status == holon::types::QueueEntryStatus::Dropped));
+    host.shutdown().await?;
+    server.abort();
+    drop(runtime);
+    drop(host);
+    provider
+        .blocked
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let restarted = RuntimeHost::new_with_provider(fixture.config().clone(), provider.clone())?;
+    let (base, server) = spawn_server_for_host(restarted.clone()).await?;
+    assert_eq!(
+        accepted(
+            client
+                .post(format!("{base}{target}"))
+                .json(&body)
+                .send()
+                .await?
+        )
+        .await?,
+        result
+    );
+    let revived = restarted.get_operator_agent("discard-subject").await?;
+    assert_eq!(revived.storage().read_recent_turns(20)?.len(), turns.len());
+    assert_eq!(provider.entered.available_permits(), 0);
+    restarted.spawn_daemon_deletion_coordinator();
+    let deleted = client
+        .delete(format!("{base}/api/control/agents/discard-subject"))
+        .json(&json!({"expected_incarnation":1,"archive":true}))
+        .send()
+        .await?;
+    ensure!(
+        deleted.status().is_success(),
+        "delete after discard: {}",
+        deleted.text().await?
+    );
+    restarted.shutdown().await?;
     server.abort();
     Ok(())
 }

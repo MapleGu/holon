@@ -130,3 +130,21 @@ invalid identity values, zero guards, or `expected_revision == u64::MAX` return
 HTTP 400.
 A receipt insert failure rolls back all finish writes, so a later exact retry
 can safely perform the original completion.
+
+### Discarding a failed or cancelled ordinary delivery
+
+`conditional_work_item_delivery_discard: true` advertises the optional
+`outcome: "discarded"` on the same finish route. Use the original delivery
+identity and the current WorkItem revision. The exact ordinary Turn must have
+failed definitively or been interrupted by an explicit operator abort or stop.
+For a failure, the original delivery's settled pause keeps it from running again
+without new evidence. For an explicit interruption, the same transaction drops
+that delivery's interrupted queue entry. Turns with a possible external side
+effect, a further execution or delivery, or pending wait or continuation remain
+ineligible. The one revision written by the original Turn when committing its
+initial plan can be used if no other revision has intervened.
+
+The returned finish receipt includes `outcome: "discarded"`. The WorkItem links
+to a technical Failure Brief and the original Turn retains its prior result.
+The receipt and the WorkItem retirement are atomic. Use the identical request
+for retries after an unknown response.
