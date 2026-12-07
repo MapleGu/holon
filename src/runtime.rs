@@ -1438,12 +1438,26 @@ fn execution_protocol_settlement_transition_from_facts(
                 || reason == restricted_work_item_delivery::NO_SUBMISSION)))
         && storage.read_message_by_id(&record.message_id)?.is_some_and(|message|
             crate::runtime_db::work_item_delivery::is_restricted(&message));
-    if record.status != QueueEntryStatus::Processed && !restricted_cancel {
+    let aborted = record.status == QueueEntryStatus::Aborted;
+    if record.status != QueueEntryStatus::Processed && !aborted {
         return Ok(interrupted("runtime_interrupted"));
     }
     let Some(message) = storage.read_message_by_id(&record.message_id)? else {
         return Ok(interrupted("source_message_missing"));
     };
+    // A definitively failed ordinary delivery stays paused for its owner to finish.
+    // Interrupt would make it runnable and schedule a successor without new evidence.
+    let failed_delivery = aborted
+        && matches!(attempt.binding, ExecutionBinding::WorkItem { .. })
+        && crate::wake_contract::is_work_item_delivery(&message)
+        && !crate::runtime_db::work_item_delivery::is_restricted(&message)
+        && terminal_turn.is_some_and(|turn| {
+            !turn.external_side_effect_possible
+                && turn.input_message_ids.as_slice() == [record.message_id.as_str()]
+        });
+    if aborted && !restricted_cancel && !failed_delivery {
+        return Ok(interrupted("runtime_interrupted"));
+    }
     let owner = match &attempt.binding {
         ExecutionBinding::WorkItem { work_item_id } => crate::types::TurnOwner::WorkItem {
             work_item_id: work_item_id.clone(),

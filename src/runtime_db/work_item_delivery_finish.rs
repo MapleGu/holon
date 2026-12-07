@@ -15,9 +15,15 @@ use crate::runtime::resident_input_evidence::InputEvidenceScope;
 use crate::runtime::resident_work::{WorkFamily, WorkKey};
 use crate::runtime_error::{RuntimeError, RuntimeErrorDomain};
 use crate::types::{
-    AgentMessageDeliveryState, BriefKind, BriefRecord, TurnRecord, TurnTerminalKind,
-    WorkItemRecord, WorkItemState,
+    AgentMessageDeliveryState, BriefKind, BriefRecord, QueueEntryRecord, QueueEntryStatus,
+    TurnRecord, TurnTerminalKind, WorkItemRecord, WorkItemState,
 };
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FinishOutcome {
+    Discarded,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct FinishProof {
@@ -29,6 +35,8 @@ pub(crate) struct FinishProof {
     pub expected_revision: u64,
     pub message_id: String,
     pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<FinishOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,6 +49,8 @@ pub(crate) struct FinishReceipt {
     pub message_id: String,
     pub turn_id: String,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<FinishOutcome>,
 }
 
 pub(crate) fn conflict() -> RuntimeError {
@@ -73,6 +83,7 @@ impl FinishProof {
             message_id: self.message_id.clone(),
             turn_id: self.turn_id.clone(),
             revision: self.expected_revision.checked_add(1).context(conflict())?,
+            outcome: self.outcome,
         })
     }
 }
@@ -127,7 +138,8 @@ pub(crate) fn insert_receipt_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Re
     Ok(())
 }
 
-pub(crate) fn validate_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Result<()> {
+fn validate_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Result<Option<QueueEntryRecord>> {
+    let discarded = proof.outcome == Some(FinishOutcome::Discarded);
     let receipt = super::work_item_delivery::lookup(
         tx,
         &proof.agent_id,
@@ -149,8 +161,7 @@ pub(crate) fn validate_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Result<(
     let delivery =
         super::agent_message_delivery::delivery_by_id(tx, &delivery_id)?.context(conflict())?;
     ensure!(
-        delivery.state == AgentMessageDeliveryState::Consumed
-            && delivery.turn_id.as_deref() == Some(&proof.turn_id),
+        delivery.turn_id.as_deref() == Some(&proof.turn_id),
         conflict()
     );
     let work_payload: String = tx
@@ -180,15 +191,32 @@ pub(crate) fn validate_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Result<(
          WHERE agent_id=?1 AND current_work_item_id=?2 ORDER BY turn_index DESC,created_at DESC LIMIT 1",
         params![proof.agent_id, proof.work_item_id], |row| row.get(0)).optional()?;
     let turn: TurnRecord = serde_json::from_str(&latest.context(conflict())?)?;
+    let terminal = turn.terminal.as_ref().context(conflict())?;
+    let interrupted = discarded
+        && terminal.kind == TurnTerminalKind::Interrupted
+        && matches!(
+            terminal.reason.as_deref(),
+            Some("operator_aborted" | "agent_stopped")
+        );
     ensure!(
         turn.turn_id == proof.turn_id
             && turn.agent_id == proof.agent_id
             && turn.current_work_item_id.as_deref() == Some(&proof.work_item_id)
             && turn.input_message_ids.as_slice() == [proof.message_id.as_str()]
-            && turn
-                .terminal
-                .as_ref()
-                .is_some_and(|terminal| terminal.kind == TurnTerminalKind::Completed),
+            && if discarded {
+                !turn.external_side_effect_possible
+                    && turn
+                        .live_input_batches
+                        .iter()
+                        .all(|batch| batch.items.is_empty())
+                    && (interrupted
+                        || matches!(
+                            terminal.kind,
+                            TurnTerminalKind::ProviderFailed | TurnTerminalKind::Aborted
+                        ))
+            } else {
+                terminal.kind == TurnTerminalKind::Completed
+            },
         conflict()
     );
     // Native deliveries settle through their consumed delivery and canonical
@@ -213,16 +241,28 @@ pub(crate) fn validate_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Result<(
                 && turn.produced_brief_ids.contains(&brief.id)
                 && brief.related_message_id.as_deref() == Some(&proof.message_id)
         });
-    ensure!(has_result, conflict());
+    ensure!(has_result != discarded, conflict());
+    if discarded {
+        let source: String = tx.query_row(
+            "SELECT payload_json FROM messages WHERE agent_id=?1 AND message_id=?2",
+            params![proof.agent_id, proof.message_id],
+            |row| row.get(0),
+        )?;
+        let source = serde_json::from_str(&source)?;
+        ensure!(
+            !super::work_item_delivery::is_restricted(&source)
+                && work.result_brief_id.is_none()
+                && work.completion_intent.is_none(),
+            conflict()
+        );
+    }
     let protocol = execution_protocol_repository::load_state_tx(tx, &proof.agent_id)?;
     let execution = protocol
         .work_items
         .get(&proof.work_item_id)
         .context(conflict())?;
     ensure!(
-        execution.source_revision == proof.expected_revision
-            && matches!(&execution.state,
-        WorkItemExecutionState::Paused { reason, .. } if reason == "work_item_delivery_settled"),
+        execution.source_revision == proof.expected_revision,
         conflict()
     );
     let is_target = |attempt: &&crate::domain::execution_protocol::ExecutionAttempt| {
@@ -243,14 +283,53 @@ pub(crate) fn validate_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Result<(
         .as_ref()
         .and_then(|id| protocol.outcomes.get(id))
         .context(conflict())?;
+    let settled_delivery = if terminal.kind == TurnTerminalKind::Aborted {
+        AgentMessageDeliveryState::Failed
+    } else {
+        AgentMessageDeliveryState::Consumed
+    };
+    let settled = attempt.state == ExecutionAttemptState::Settled
+        && delivery.state == settled_delivery
+        && matches!(&outcome.outcome, ExecutionOutcome::WorkItem(WorkItemOutcome::Pause { reason })
+            if reason == "work_item_delivery_settled")
+        && matches!(&execution.state, WorkItemExecutionState::Paused { reason, .. }
+            if reason == "work_item_delivery_settled");
+    let cancelled = interrupted
+        && attempt.state == ExecutionAttemptState::Interrupted
+        && delivery.state == AgentMessageDeliveryState::Dispatched
+        && matches!(
+            &outcome.outcome,
+            ExecutionOutcome::WorkItem(WorkItemOutcome::Interrupted { .. })
+        );
     ensure!(
-        attempt.state == ExecutionAttemptState::Settled
-            && attempt.admitted_fences.work_item_source_revision == Some(proof.expected_revision)
-            && outcome.attempt_id == attempt.attempt_id
-            && matches!(&outcome.outcome, ExecutionOutcome::WorkItem(WorkItemOutcome::Pause { reason })
-            if reason == "work_item_delivery_settled"),
+        (settled || cancelled) && outcome.attempt_id == attempt.attempt_id,
         conflict()
     );
+    let admitted_revision = attempt.admitted_fences.work_item_source_revision;
+    if admitted_revision != Some(proof.expected_revision) {
+        // Failed turns can record the initial plan artifact on their way out.
+        // Only this Turn's one revision advance can succeed the admitted revision.
+        let closed = discarded
+            && admitted_revision.and_then(|revision| revision.checked_add(1))
+                == Some(proof.expected_revision)
+            && work.turn_id.as_deref() == Some(&proof.turn_id)
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit_events WHERE kind='work_item_written'
+                AND json_extract(data_json,'$.data.agent_id')=?1
+                AND json_extract(data_json,'$.data.work_item_id')=?2
+                AND json_extract(data_json,'$.data.turn_id')=?3
+                AND json_extract(data_json,'$.data.revision')=?4
+                AND json_extract(data_json,'$.data.action')='turn_end_committed')",
+                params![
+                    proof.agent_id,
+                    proof.work_item_id,
+                    proof.turn_id,
+                    proof.expected_revision
+                ],
+                |row| row.get(0),
+            )?;
+        ensure!(closed, conflict());
+    }
     ensure!(
         !protocol
             .attempts
@@ -271,8 +350,14 @@ pub(crate) fn validate_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Result<(
     let queued: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM queue_entries q JOIN messages m ON m.evidence_id=q.message_id
         WHERE q.agent_id=?1 AND json_extract(m.payload_json,'$.work_item_id')=?2
-        AND q.status IN ('queued','dequeued','interjected','interrupted'))",
-        params![proof.agent_id, proof.work_item_id],
+        AND q.status IN ('queued','dequeued','interjected','interrupted')
+        AND NOT (?3 AND q.message_id=?4 AND q.status='interrupted'))",
+        params![
+            proof.agent_id,
+            proof.work_item_id,
+            interrupted,
+            proof.message_id
+        ],
         |row| row.get(0),
     )?;
     ensure!(!active_wait && !continuation && !queued, conflict());
@@ -290,7 +375,7 @@ pub(crate) fn validate_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Result<(
         let binding = target_binding.context(conflict())?;
         ensure!(
             state.current_run_id.is_none()
-                && target_turn
+                && (discarded || target_turn)
                 && binding.turn_id == proof.turn_id
                 && binding.source_message_id == proof.message_id
                 && binding.activation_id.as_deref() == Some(&attempt.attempt_id)
@@ -299,7 +384,16 @@ pub(crate) fn validate_tx(tx: &Transaction<'_>, proof: &FinishProof) -> Result<(
             conflict()
         );
     }
-    Ok(())
+    if interrupted {
+        let payload: String = tx.query_row(
+            "SELECT payload_json FROM queue_entries WHERE agent_id=?1 AND message_id=?2 AND status='interrupted'",
+            params![proof.agent_id, proof.message_id], |row| row.get(0),
+        ).optional()?.context(conflict())?;
+        return Ok(Some(super::repositories::decode_queue_entry_payload(
+            &payload,
+        )?));
+    }
+    Ok(None)
 }
 
 impl super::RuntimeDb {
@@ -315,16 +409,55 @@ impl super::RuntimeDb {
             if lookup(tx, proof)?.is_some() {
                 return Ok(TransitionCommit::default());
             }
-            validate_tx(tx, proof)?;
+            let interrupted = validate_tx(tx, proof)?;
             let keys = std::collections::BTreeSet::from([WorkKey::new(
                 WorkFamily::Work,
                 &proof.work_item_id,
             )]);
             let work_proof = super::work_snapshot::prepare_work_write_tx(tx, scope, &keys)?;
             super::work_snapshot::preflight_work_write_snapshot_tx(tx, &work_proof, request)?;
+            let mut command = command.clone();
+            let mut dropped_message = None;
+            if let Some(expected) = interrupted {
+                let mut dropped = expected.clone();
+                dropped.status = QueueEntryStatus::Dropped;
+                dropped.updated_at = chrono::Utc::now();
+                ensure!(
+                    super::repositories::compare_and_set_queue_entry_tx(tx, &expected, &dropped)?,
+                    conflict()
+                );
+                ensure!(
+                    super::agent_message_delivery::advance_delivery_state_for_message_tx(
+                        tx,
+                        &dropped.message_id,
+                        AgentMessageDeliveryState::Failed,
+                        Some("discarded cancelled WorkItem delivery"),
+                    )?,
+                    conflict()
+                );
+                let mutation = command
+                    .agent_state
+                    .as_mut()
+                    .context("finish requires AgentState")?;
+                let pending = super::current_query::pending_queue_count(tx, &proof.agent_id)?;
+                mutation
+                    .expected
+                    .as_mut()
+                    .context("finish requires original AgentState")?
+                    .pending = pending;
+                mutation.record.pending = pending;
+                dropped_message = Some(dropped.message_id);
+            }
             let mut commit = self
                 .transitions_in_scope(scope)
-                .commit_work_item_tx(tx, command, execution, true)?;
+                .commit_work_item_tx(tx, &command, execution, true)?;
+            if let Some(message_id) = dropped_message {
+                commit
+                    .effects
+                    .removed_queue_message_ids
+                    .push(message_id.clone());
+                commit.effects.current_queue_write_ids.push(message_id);
+            }
             let final_state = commit
                 .effects
                 .agent_state

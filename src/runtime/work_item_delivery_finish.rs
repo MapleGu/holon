@@ -5,7 +5,7 @@ use crate::runtime_db::{
         AgentStateMutation, ExecutionProtocolTransition, WorkItemMutation,
         WorkItemTransitionCommand,
     },
-    work_item_delivery_finish::{self, FinishProof, FinishReceipt},
+    work_item_delivery_finish::{self, FinishOutcome, FinishProof, FinishReceipt},
 };
 use crate::types::{
     AuditEvent, BriefKind, BriefRecord, CompletionReportRequirement, CompletionReportState,
@@ -44,13 +44,25 @@ impl RuntimeHandle {
             .load_execution_protocol_state_if_initialized(&proof.agent_id)?
             .and_then(|state| state.work_items.get(&proof.work_item_id).cloned())
             .context(work_item_delivery_finish::conflict())?;
-        let report = format!("Technical delivery {} settled successfully in turn {} (message {}). This closes only the native execution objective; it is not business completion.",
-            proof.client_request_id, proof.turn_id, proof.message_id);
-        let mut brief = BriefRecord::new(&proof.agent_id, BriefKind::Result, &report, None, None);
+        let discarded = proof.outcome == Some(FinishOutcome::Discarded);
+        let (kind, report) = if discarded {
+            (
+                BriefKind::Failure,
+                format!(
+                    "Technical delivery {} was discarded after turn {} ended (message {}).",
+                    proof.client_request_id, proof.turn_id, proof.message_id
+                ),
+            )
+        } else {
+            (BriefKind::Result, format!("Technical delivery {} settled successfully in turn {} (message {}). This closes only the native execution objective; it is not business completion.", proof.client_request_id, proof.turn_id, proof.message_id))
+        };
+        let mut brief = BriefRecord::new(&proof.agent_id, kind, &report, None, None);
         brief.work_item_id = Some(proof.work_item_id.clone());
         brief.workspace_id = record.workspace_id.clone();
-        brief.turn_id = Some(proof.turn_id.clone());
-        brief.related_message_id = Some(proof.message_id.clone());
+        if !discarded {
+            brief.turn_id = Some(proof.turn_id.clone());
+            brief.related_message_id = Some(proof.message_id.clone());
+        }
         let now = Utc::now();
         record.state = WorkItemState::Completed;
         record.revision = proof
@@ -182,6 +194,7 @@ mod tests {
             expected_revision: 1,
             message_id: "synthetic-message".into(),
             turn_id: "synthetic-turn".into(),
+            outcome: None,
         };
         let mut waiting = Box::pin(runtime.finish_work_item_delivery(proof.clone()));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());

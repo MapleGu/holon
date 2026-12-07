@@ -1,6 +1,6 @@
 //! Conditional technical WorkItem completion; never delegates to ordinary completion.
 use super::*;
-use crate::runtime_db::work_item_delivery_finish::FinishProof;
+use crate::runtime_db::work_item_delivery_finish::{FinishOutcome, FinishProof};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,6 +10,7 @@ pub(super) struct FinishRequest {
     expected_revision: u64,
     message_id: String,
     turn_id: String,
+    outcome: Option<FinishOutcome>,
 }
 
 pub(super) async fn post(
@@ -52,6 +53,7 @@ pub(super) async fn post(
         expected_revision: request.expected_revision,
         message_id: request.message_id,
         turn_id: request.turn_id,
+        outcome: request.outcome,
     };
     let (_, receipt) = state
         .host
